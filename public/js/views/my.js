@@ -49,8 +49,8 @@ export function render({ root }) {
         statusPill(s.status)),
       s.note ? h('blockquote', { class: 'note' }, h('b', { text: s.status === 'rejected' ? 'Reviewer: ' : 'Note: ' }), s.note) : null,
       h('div', { class: 'sub-actions' },
-        pub?.fileId ? h('a', { class: 'btn btn-ghost btn-sm', href: `#/file/${pub.fileId}` }, icon('eye'), 'View in archive') : null,
-        pub?.url && !pub.fileId ? h('a', { class: 'btn btn-ghost btn-sm', href: pub.url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), 'Open link') : null,
+        pub?.itemId || pub?.fileId ? h('a', { class: 'btn btn-ghost btn-sm', href: `#/file/${pub.itemId || pub.fileId}` }, icon('eye'), 'View in archive') : null,
+        pub?.url && !pub.fileId && !pub.itemId ? h('a', { class: 'btn btn-ghost btn-sm', href: pub.url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), 'Open link') : null,
         pub?.folderPath ? h('span', { class: 'muted small' }, icon('folder'), pub.folderPath) : null,
         ['pending', 'uploading'].includes(s.status) ? h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => withdraw(s) }, icon('back'), 'Withdraw') : null));
   }

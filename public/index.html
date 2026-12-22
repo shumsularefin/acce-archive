@@ -8,7 +8,10 @@
 <meta name="description" content="Departmental archive of books, lecture material, question banks and research - Department of Applied Chemistry and Chemical Engineering, GSTU.">
 <meta property="og:title" content="ACCE Archive · GSTU">
 <meta property="og:description" content="Books, lecture material, question banks and research for Applied Chemistry & Chemical Engineering, GSTU.">
-<meta property="og:image" content="/icon-512.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://accearchive.web.app/">
+<meta name="twitter:card" content="summary">
+<meta property="og:image" content="https://accearchive.web.app/icon-512.png">
 <title>ACCE Archive · GSTU</title>
 
 <link rel="icon" href="/favicon.ico" sizes="48x48">
@@ -80,6 +83,9 @@
   <symbol id="i-book" viewBox="0 0 24 24"><path d="M3 5.2c2.7-.8 5.3-.8 8 0v14c-2.7-.8-5.3-.8-8 0z"/><path d="M21 5.2c-2.7-.8-5.3-.8-8 0v14c2.7-.8 5.3-.8 8 0z"/><path d="M12 5.2v14"/></symbol>
   <symbol id="i-cap" viewBox="0 0 24 24"><path d="M12 3.5 22 8l-10 4.5L2 8z"/><path d="M6 10.2V15c0 1.7 2.7 3 6 3s6-1.3 6-3v-4.8"/><path d="M22 8v5.5"/></symbol>
   <symbol id="i-question" viewBox="0 0 24 24"><path d="M6 2.8h8.5L19 7.3V21H6z"/><path d="M14.2 2.8v4.6H19"/><path d="M10.2 11.3c0-1 .8-1.8 1.8-1.8s1.8.8 1.8 1.8c0 1.3-1.8 1.4-1.8 2.7"/><path d="M12 17.2h.01"/></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 3.5h12V21l-6-4.5L6 21z"/></symbol>
+  <symbol id="i-bookmark-on" viewBox="0 0 24 24"><path d="M6 3.5h12V21l-6-4.5L6 21z" fill="currentColor"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.6"/><circle cx="17.5" cy="5.5" r="2.6"/><circle cx="17.5" cy="18.5" r="2.6"/><path d="m8.3 10.7 6.9-3.9M8.3 13.3l6.9 3.9"/></symbol>
   <symbol id="i-flask" viewBox="0 0 24 24"><path d="M10 3v5.4L4.9 17c-.8 1.4.2 3.1 1.8 3.1h10.6c1.6 0 2.6-1.7 1.8-3.1L14 8.4V3"/><path d="M8.6 3h6.8"/><path d="M7.2 14.2h9.6"/></symbol>
 </svg>
 
@@ -99,6 +105,7 @@
 <div id="boot" class="boot" aria-live="polite">
   <span class="crest"><img src="assets/acce-crest-192.png" alt="" width="80" height="80"></span>
   <p>Opening the archive…</p>
+  <noscript><p>This site needs JavaScript to list the archive. Please switch it on, or use another browser.</p></noscript>
 </div>
 
 <div id="gate" class="gate" hidden></div>
@@ -129,7 +136,8 @@
     </div>
   </header>
 
-  <div id="announce" class="announce" hidden></div>
+  <div id="announce" class="announce" role="status" hidden></div>
+  <div id="offline" class="offline" role="status" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg><span>You are offline. The catalogue still works; opening files needs a connection.</span></div>
 
   <main id="view" tabindex="-1"></main>
 
@@ -146,8 +154,10 @@
       <nav class="foot-col" aria-label="Archive">
         <h3>Archive</h3>
         <a href="#/">Home</a>
-        <a href="#/browse/bsc">Browse collections</a>
+        <a href="#/library">Browse collections</a>
         <a href="#/search">Search</a>
+        <a href="#/saved">Saved items</a>
+        <a href="#/wanted">Wanted material</a>
         <a href="#/about">About &amp; policies</a>
       </nav>
       <nav class="foot-col" aria-label="Contribute">

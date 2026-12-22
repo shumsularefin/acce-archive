@@ -17,6 +17,25 @@ export function storageOf(entry) {
   return entry.kind === 'link' ? { provider: 'url', url: entry.url } : { provider: 'drive', id: entry.id };
 }
 
+/** Players for links that can be shown in place. */
+export function embedUrl(url) {
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  const host = u.hostname.replace(/^(www|m)\./, '');
+  const id = host === 'youtu.be' ? u.pathname.slice(1) : host === 'youtube.com' ? u.searchParams.get('v') || /^\/(?:live|shorts|embed)\/([\w-]+)/.exec(u.pathname)?.[1] : '';
+  if (id && /^[\w-]{6,20}$/.test(id)) return `https://www.youtube-nocookie.com/embed/${id}`;
+  const list = host === 'youtube.com' && u.searchParams.get('list');
+  if (list && /^[\w-]+$/.test(list)) return `https://www.youtube-nocookie.com/embed/videoseries?list=${list}`;
+  const file = host === 'drive.google.com' && /^\/file\/d\/([\w-]+)/.exec(u.pathname)?.[1];
+  return file ? `https://drive.google.com/file/d/${file}/preview` : null;
+}
+
+/** First-page picture for files Drive can render, or null. */
+export function thumbOf(entry, width = 320) {
+  const s = storageOf(entry);
+  return s.provider === 'drive' && s.id ? `https://drive.google.com/thumbnail?id=${enc(s.id)}&sz=w${width}` : null;
+}
+
 /** @returns {{provider, preview: string|null, download: string, open: string}} */
 export function resolve(entry) {
   const s = storageOf(entry);
@@ -34,7 +53,7 @@ export function resolve(entry) {
       return { provider: 'r2', preview: INLINE.test(entry.mimeType || '') ? url : null, download: url, open: url };
     }
     case 'url':
-      return { provider: 'url', preview: null, download: s.url, open: s.url };
+      return { provider: 'url', preview: embedUrl(s.url), download: s.url, open: s.url };
     default:
       return { provider: s.provider, preview: null, download: '#', open: '#' };
   }

@@ -64,4 +64,5 @@ That is many years of departmental output if media is linked rather than uploade
 
 - Folder IDs are configuration (`config.js` + `ROOT_FOLDERS`). Drive file IDs survive moves within Drive, so `#/file/<id>` links keep working.
 - If files are copied to a *different* account, their IDs change. Re-run *Index checksums* and update the `items` records. A one-off script can map old IDs to new ones, using the stored SHA-256 checksums.
+- *Dashboard → Catalogue → Backup* downloads the whole catalogue as JSON (or CSV for a spreadsheet). Keep a copy outside Google now and then.
 - Catalogue metadata is stored in both Firestore and each file's Drive properties, so it survives either side being rebuilt.

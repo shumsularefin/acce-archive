@@ -4,15 +4,20 @@
    report, and staff curation tools (edit record, take down).
    ============================================================ */
 import { TAXONOMY } from '../taxonomy.js';
-import { h, icon, modal, ask, toast, fmtSize, fmtDate, fmtSession, copyText, fill } from '../lib/dom.js';
+import { h, icon, modal, ask, toast, fmtSize, fmtDate, fmtSession, copyText, share, fill } from '../lib/dom.js';
+import { cleanTitle } from '../lib/infer.js';
+import { replaceHash, page } from '../lib/route.js';
 import { kindOf, KIND_LABEL, fileMeta, isFolder, clearListingCache } from '../services/drive.js';
 import { fb, isAdmin, report } from '../services/firebase.js';
 import { call, backendReady } from '../services/backend.js';
 import { resolve, PROVIDER_LABEL } from '../services/storage.js';
-import { getItem, saveItem, libraryHref } from '../services/catalog.js';
+import { getItem, saveItem, itemHref, courseHref, courses, allRecords, toEntry } from '../services/catalog.js';
+import { noteOpened } from '../services/shelf.js';
+import { saveButton } from './rows.js';
 
 const KIND_ICON = { folder: 'folder', pdf: 'pdf', doc: 'doc', sheet: 'sheet', slides: 'slides', archive: 'archive', image: 'image', audio: 'audio', video: 'video', code: 'code', link: 'link', file: 'file' };
-const NO_PREVIEW = new Set(['archive', 'code', 'link', 'folder']);
+const NO_PREVIEW = new Set(['archive', 'code', 'folder']);
+const LARGE = 50 * 1048576;                 // worth a warning on mobile data
 
 export function fileIcon(f) {
   const k = kindOf(f);
@@ -33,37 +38,95 @@ export function recordOf(f) {
 
 export const shareUrl = (f) => `${location.origin}${location.pathname}#/file/${encodeURIComponent(f.id)}`;
 
-export async function openPreview(file, { onChanged } = {}) {
+/** Open the preview named in ?item= or ?file=, once: the parameter goes, so closing it is final. */
+export function openFromQuery(query, find, opts) {
+  const id = query.get('item') || query.get('file');
+  if (!id) return;
+  const [path, qs = ''] = page.hash.split('?');
+  const rest = new URLSearchParams(qs);
+  rest.delete('item'); rest.delete('file');
+  replaceHash(path + (rest.size ? `?${rest}` : ''));
+  const target = find(id);
+  if (target) openPreview(target, opts);
+}
+
+/**
+ * @param list       entries shown alongside this one: Previous / Next and the arrow keys step through them
+ * @param onChanged  called after a staff edit or take-down
+ */
+export function openPreview(file, { onChanged, list = [] } = {}) {
   let f = file;
-  const k = kindOf(f);
-  if (k === 'link') return openLink(f);
-  const at = resolve(f);
-
-  const frame = NO_PREVIEW.has(k) || !at.preview
-    ? h('div', { class: 'pv-none' }, h('div', { class: 'empty-ic' }, icon(KIND_ICON[k])), h('p', { text: `${KIND_LABEL[k]} files cannot be previewed in the browser.` }),
-      h('a', { class: 'btn btn-primary', href: at.download, target: '_blank', rel: 'noopener' }, icon('download'), 'Download'))
-    : h('div', { class: 'pv-frame loading' }, h('iframe', {
-      src: at.preview, title: `Preview of ${f.name}`, loading: 'lazy', allow: 'autoplay', referrerpolicy: 'no-referrer',
-      onload: (e) => e.target.parentElement.classList.remove('loading')
-    }), h('span', { class: 'spinner' }));
-
+  const stage = h('div', { class: 'pv-stage' });
   const side = h('aside', { class: 'pv-side' });
-  const m = modal({ title: f.name, body: h('div', { class: 'pv' }, frame, side), wide: true, className: 'modal-preview' });
+  const m = modal({ title: f.name, body: h('div', { class: 'pv' }, stage, side), wide: true, className: 'modal-preview', url: shareUrl(f) });
+  const at = () => list.findIndex((x) => x.id === f.id);
 
-  const draw = () => {
-    const rec = recordOf(f);
-    const urls = resolve(f);
-    const fileName = f.fileName || f.name;
-    const desc = f.item ? f.item.description : f.description;
+  if (list.length > 1 && at() >= 0) {
+    const nav = (d, label, cls) => h('button', { class: 'icon-btn', type: 'button', 'aria-label': label, title: `${label} (${d < 0 ? '←' : '→'})`, onclick: () => step(d) }, icon('chevron', cls));
+    const pos = h('span', { class: 'pv-pos muted small' });
+    m.el.querySelector('.modal-head h2').after(h('span', { class: 'pv-nav' }, nav(-1, 'Previous item', 'rot-180'), pos, nav(1, 'Next item', '')));
+    m.el.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(e.key) || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+      e.preventDefault();
+      step(e.key === 'ArrowLeft' ? -1 : 1);
+    });
+    m.setPos = () => {
+      pos.textContent = `${at() + 1} / ${list.length}`;
+      const [prev, next] = m.el.querySelectorAll('.pv-nav button');
+      prev.disabled = at() === 0; next.disabled = at() === list.length - 1;
+    };
+  }
+  function step(d) {
+    const next = list[at() + d];
+    if (!next) return;
+    f = next;
+    history.replaceState(history.state, '', shareUrl(f));
+    show();
+  }
+
+  function show() {
+    const k = kindOf(f), link = k === 'link', urls = resolve(f), shown = f.id;
+    m.setTitle(f.name);
+    m.setPos?.();
+    noteOpened(f);
+    fill(stage, NO_PREVIEW.has(k) || !urls.preview
+      ? h('div', { class: 'pv-none' }, h('div', { class: 'empty-ic' }, icon(KIND_ICON[k])),
+        h('p', { text: link ? urls.open : `${KIND_LABEL[k]} files cannot be previewed in the browser.` }),
+        h('a', { class: 'btn btn-primary', href: urls.download, target: '_blank', rel: 'noopener noreferrer' }, icon(link ? 'external' : 'download'), link ? 'Open link' : 'Download'))
+      : h('div', { class: 'pv-frame loading' }, h('iframe', {
+        src: urls.preview, title: `Preview of ${f.name}`, allow: 'autoplay; fullscreen', referrerpolicy: 'strict-origin-when-cross-origin',
+        onload: (e) => e.target.parentElement?.classList.remove('loading')
+      }), h('span', { class: 'spinner' })));
+    side.scrollTop = 0;
+    draw();
+    // Drive entries from the index carry only the essentials; fetch links, description and properties lazily.
+    if (!f.item && !link && !f.webViewLink && !isFolder(f)) {
+      fileMeta(f.id).then((full) => { if (f.id === shown && m.el.open) { f = { ...f, ...full }; draw(); } }).catch(() => {});
+    }
+  }
+
+  function draw() {
+    const rec = recordOf(f), urls = resolve(f), link = kindOf(f) === 'link';
+    const fileName = f.fileName || (f.item ? '' : f.name);
+    const desc = f.item || link ? rec.description : f.description;
+    const others = f.item ? otherCopies(f.item) : [];
     fill(side,
-      h('div', { class: 'pv-title' }, fileIcon(f), h('div', {}, h('h3', { text: rec.title || f.name }), rec.title && rec.title !== fileName ? h('p', { class: 'muted small', text: fileName }) : null)),
-      f.path?.length ? h(f.item ? 'a' : 'p', { class: 'pv-path', href: f.item ? libraryHref(f.item) : null, onclick: f.item ? () => m.close() : null }, icon('folder'), f.path.join(' / ')) : null,
+      h('div', { class: 'pv-title' }, fileIcon(f), h('div', {}, h('h3', { text: f.item ? f.name : rec.title || f.name }), fileName && fileName !== f.name ? h('p', { class: 'muted small', text: fileName }) : null)),
+      f.path?.length ? h(f.item ? 'a' : 'p', { class: 'pv-path', href: f.item ? itemHref(f.item) : null, onclick: f.item ? () => m.close() : null }, icon('folder'), f.path.join(' / ')) : null,
+      h('div', { class: 'pv-actions main' },
+        h('a', { class: 'btn btn-primary', href: urls.download, target: '_blank', rel: 'noopener noreferrer' }, icon(link ? 'external' : 'download'), link ? 'Open link' : 'Download', f.size ? h('span', { class: 'btn-note', text: fmtSize(f.size) }) : null),
+        saveButton(f, { label: true, cls: 'btn btn-ghost save-btn' }),
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => share({ title: f.name, url: shareUrl(f) }) }, icon('share'), 'Share')),
+      +f.size > LARGE ? h('p', { class: 'fine pv-large' }, icon('info'), `Large file (${fmtSize(f.size)}). The preview can take a while; on mobile data you may prefer Wi-Fi.`) : null,
       metaList(rec, f),
       desc ? h('details', { class: 'pv-desc', open: !rec.record }, h('summary', { text: 'Description' }), h('p', { text: stripRecord(desc) })) : null,
-      h('div', { class: 'pv-actions' },
-        h('a', { class: 'btn btn-primary', href: urls.download, target: '_blank', rel: 'noopener' }, icon('download'), 'Download'),
-        h('a', { class: 'btn btn-ghost', href: urls.open, target: '_blank', rel: 'noopener' }, icon('external'), urls.provider === 'drive' ? 'Open in Drive' : 'Open original')),
+      rec.contributor ? h('p', { class: 'muted small', text: `Shared by ${rec.contributor}` }) : null,
+      others.length ? h('div', { class: 'pv-more' }, h('span', { class: 'eyebrow', text: 'Same material, other files' }),
+        others.map((o) => h('button', { class: 'mini-row', type: 'button', onclick: async () => { f = toEntry(o, await courses()); history.replaceState(history.state, '', shareUrl(f)); show(); } },
+          fileIcon({ name: o.file?.name, mimeType: o.file?.mime, kind: o.kind === 'link' ? 'link' : undefined }), h('span', { class: 'ellipsis', text: o.file?.name || o.title }), h('b', { text: o.file?.size ? fmtSize(o.file.size) : 'Link' })))) : null,
+      f.item?.courseCode ? h('a', { class: 'link', href: courseHref(f.item.courseCode), onclick: () => m.close() }, icon('book'), `Everything for ${f.item.courseCode}`, icon('chevron')) : null,
       h('div', { class: 'pv-actions minor' },
+        link ? null : h('a', { class: 'btn btn-quiet btn-sm', href: urls.open, target: '_blank', rel: 'noopener' }, icon('external'), urls.provider === 'drive' ? 'Open in Drive' : 'Open original'),
         h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => copyText(shareUrl(f)) }, icon('link'), 'Copy link'),
         h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => copyText(citation(f, rec), 'Citation copied') }, icon('copy'), 'Cite'),
         h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => openReport(f) }, icon('flag'), 'Report')),
@@ -72,19 +135,21 @@ export async function openPreview(file, { onChanged } = {}) {
         h('div', { class: 'pv-actions minor' },
           h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => annotate(f, rec, () => { m.close(); onChanged?.(); }) }, icon('edit'), 'Edit record'),
           h('button', { class: 'btn btn-quiet btn-sm danger', type: 'button', onclick: () => takedown(f, () => { m.close(); onChanged?.(); }) }, icon('trash'), 'Take down'))) : null);
-  };
-  draw();
-
-  // Drive entries from the index carry only the essentials; fetch links, description and properties lazily.
-  if (!f.item && !f.webViewLink && !isFolder(f)) {
-    fileMeta(f.id).then((full) => { f = { ...f, ...full }; if (m.el.open) draw(); }).catch(() => {});
   }
+  show();
+}
+
+/** The same work in another format or scan: same course, type and title. */
+function otherCopies(item) {
+  const key = (i) => `${i.courseCode}|${i.type}|${cleanTitle(i.title).toLowerCase()}`;
+  if (!item.courseCode) return [];
+  return allRecords().filter((i) => i.id !== item.id && i.status === 'published' && i.courseCode === item.courseCode && key(i) === key(item)).slice(0, 4);
 }
 
 function metaList(rec, f) {
   const rows = [
     ['Type', TAXONOMY.types[rec.type]],
-    ['Course', rec.courseCode],
+    ['Course', [rec.courseCode, f.courseTitle || rec.courseTitle].filter(Boolean).join(' · ')],
     ['Year / term', rec.level],
     ['Session', fmtSession(rec.session)],
     ['Exam', [TAXONOMY.examKinds[rec.examKind], rec.examYear].filter(Boolean).join(' ')],
@@ -95,7 +160,7 @@ function metaList(rec, f) {
     ['Format', KIND_LABEL[kindOf(f)]],
     ['Stored in', f.item ? PROVIDER_LABEL[f.item.storage?.provider] : ''],
     ['Size', f.size ? fmtSize(f.size) : ''],
-    ['Updated', f.modifiedTime ? fmtDate(f.modifiedTime) : '']
+    ['Added', f.createdTime ? fmtDate(f.createdTime) : '']
   ].filter(([, v]) => v);
   return h('dl', { class: 'meta-list' },
     rows.map(([k, v]) => [h('dt', { text: k }), h('dd', { text: v })]),
@@ -110,37 +175,28 @@ function citation(f, rec) {
   return `${parts.join('. ')} (${year}). ACCE Archive, Department of Applied Chemistry and Chemical Engineering, Gopalganj Science and Technology University. ${shareUrl(f)}`;
 }
 
-function openLink(entry) {
-  const item = entry.item || entry;
-  const rec = recordOf(entry);
-  const url = resolve(entry).open;
-  modal({
-    title: item.title || 'Link',
-    body: h('div', { class: 'stack' },
-      h('p', { class: 'pv-path' }, icon('link'), url),
-      item.folderPath ? h('p', { class: 'pv-path' }, icon('folder'), item.folderPath) : null,
-      metaList(rec, { mimeType: '', kind: 'link' }),
-      item.description ? h('p', { class: 'pre', text: item.description }) : null,
-      item.contributor ? h('p', { class: 'muted small', text: `Shared by ${item.contributor}` }) : null),
-    actions: [
-      h('button', { class: 'btn btn-quiet', type: 'button', onclick: () => openReport({ id: item.id, name: item.title }) }, icon('flag'), 'Report'),
-      h('a', { class: 'btn btn-primary', href: url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), 'Open link')]
-  });
-}
-
 /* ---------- report ---------- */
 const REASONS = { broken: 'Does not open / broken', wrong: 'Wrong folder or details', duplicate: 'Duplicate of another file', copyright: 'Copyright concern', privacy: 'Contains personal information', other: 'Something else' };
 
+/** Reports carry a sender so the team can reply; offer the sign-in right here instead of just refusing. */
+async function askToSignIn(f) {
+  const { googleButton } = await import('./signin.js');
+  const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const m = modal({ title: 'Report a problem', body: h('div', { class: 'stack' },
+    h('p', { text: 'Reports are sent with a Google account, so the archive team can reply and nobody can flood them. Only the team sees your address.' }),
+    err, googleButton({ errorEl: err, onDone: () => { m.close(); openReport(f); } })) });
+}
+
 export function openReport(f) {
-  if (!fb.user) return toast('Sign in to report a problem.', 'warn');
-  const reason = h('select', { class: 'input' }, Object.entries(REASONS).map(([k, v]) => h('option', { value: k, text: v })));
-  const details = h('textarea', { class: 'input', rows: 4, maxlength: 1500, placeholder: 'What is wrong? Links to the original or the correct folder help.' });
+  if (!fb.user) return askToSignIn(f);
+  const reason = h('select', { class: 'input', id: 'rep-reason' }, Object.entries(REASONS).map(([k, v]) => h('option', { value: k, text: v })));
+  const details = h('textarea', { class: 'input', id: 'rep-details', rows: 4, maxlength: 1500, placeholder: 'What is wrong? Links to the original or the correct folder help.' });
   const send = h('button', { class: 'btn btn-primary', type: 'button', text: 'Send report' });
   const m = modal({
     title: 'Report a problem',
     body: h('div', { class: 'stack' }, h('p', { class: 'muted', text: f.name }),
-      h('div', { class: 'field' }, h('label', { text: 'Reason' }), reason),
-      h('div', { class: 'field' }, h('label', { text: 'Details' }), details),
+      h('div', { class: 'field' }, h('label', { for: 'rep-reason', text: 'Reason' }), reason),
+      h('div', { class: 'field' }, h('label', { for: 'rep-details', text: 'Details' }), details),
       h('p', { class: 'fine', text: 'Copyright holders: reports are reviewed promptly and material is withdrawn while a concern is checked.' })),
     actions: [h('button', { class: 'btn btn-ghost', type: 'button', text: 'Cancel', onclick: () => m.close() }), send]
   });

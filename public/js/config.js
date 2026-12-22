@@ -43,7 +43,7 @@ export const CONFIG = {
   },
 
   // Recognised course-code prefixes, used to infer metadata for files imported from Drive.
-  coursePrefixes: ['ACCE', 'ACE', 'CHE', 'CHEM', 'MATH', 'PHY', 'PHYS', 'EEE', 'CSE', 'ME', 'STAT', 'ENG', 'HUM', 'ECO', 'BIO', 'GED', 'BAN'],
+  coursePrefixes: ['ACCE', 'ACE', 'CHE', 'CHEM', 'MATH', 'PHY', 'PHYS', 'EEE', 'CSE', 'ME', 'STA', 'STAT', 'ENG', 'HUM', 'ECO', 'BIO', 'GED', 'BAN'],
 
   idPattern: /^(\d{2})ACE0(\d{2})$/,   // 20ACE001
   sessionFrom: 2015,

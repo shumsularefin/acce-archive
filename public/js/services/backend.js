@@ -25,7 +25,11 @@ export function useServiceUrl(u) {
 let loadPromise;
 export function loadBackend() {
   if (serviceUrlFromCode()) return Promise.resolve(true);
-  loadPromise ||= initFirebase().then(async (ok) => { if (ok) useServiceUrl((await getSettings()).backendUrl); return backendReady(); });
+  loadPromise ||= initFirebase().then(async (ok) => {
+    if (ok) useServiceUrl((await getSettings()).backendUrl);
+    else loadPromise = null;                       // offline: ask again next time
+    return backendReady();
+  });
   return loadPromise;
 }
 

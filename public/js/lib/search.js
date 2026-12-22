@@ -6,6 +6,7 @@
    ============================================================ */
 import { TAXONOMY } from '../taxonomy.js';
 import { kindOf } from '../services/drive.js';
+import { natural } from './titles.js';
 
 const fold = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '');
 const words = (s) => fold(s).replace(/[_\-.()[\],/]+/g, ' ');
@@ -41,11 +42,13 @@ export function buildDocs(index, links = []) {
 export function buildCatalogDocs(entries) {
   return entries.map((e) => {
     const it = e.item;
-    const rec = [it.courseCode, it.courseTitle, (it.tags || []).join(' '), it.session, (it.curricula || []).join(' '), it.instructors, it.authors,
+    const rec = [it.courseCode, it.courseTitle || e.courseTitle, (it.tags || []).join(' '), it.session, (it.curricula || []).join(' '), it.instructors, it.authors,
       it.description, TAXONOMY.types[it.type], TAXONOMY.examKinds[it.examKind], e.fileName].filter(Boolean).join(' ');
-    const d = doc(e, it.title, rec, e.path.join(' '));
+    const d = doc(e, e.name || it.title, rec, e.path.join(' '));
     d.year = it.examYear ? String(it.examYear) : yearOf({ name: e.fileName, path: e.path });
     d.type = it.type || '';
+    d.course = it.courseCode || '';
+    d.level = it.level || '';
     return d;
   });
 }
@@ -77,7 +80,7 @@ export function score(d, tokens) {
 /**
  * @param docs   from buildDocs
  * @param q      free text
- * @param filters {root, kind, type, year}
+ * @param filters {root, kind, type, year, course, level}
  * @param sort   'rel' | 'new' | 'name'
  */
 export function search(docs, q, filters = {}, sort = 'rel') {
@@ -88,20 +91,89 @@ export function search(docs, q, filters = {}, sort = 'rel') {
     if (filters.kind && d.kind !== filters.kind) continue;
     if (filters.type && d.type !== filters.type) continue;
     if (filters.year && d.year !== filters.year) continue;
+    if (filters.course && d.course !== filters.course) continue;
+    if (filters.level && d.level !== filters.level) continue;
     const s = tokens.length ? score(d, tokens) : 1;
     if (s > 0) out.push({ d, s });
   }
   const newest = (a, b) => (b.d.f.createdTime || b.d.f.modifiedTime || '').localeCompare(a.d.f.createdTime || a.d.f.modifiedTime || '');
-  if (sort === 'name') out.sort((a, b) => a.d.name.localeCompare(b.d.name));
+  if (sort === 'name') out.sort((a, b) => natural(a.d.name, b.d.name));
   else if (sort === 'new' || !tokens.length) out.sort(newest);
-  else out.sort((a, b) => b.s - a.s || newest(a, b));
+  else out.sort((a, b) => b.s - a.s || newest(a, b) || natural(a.d.name, b.d.name));
   return { tokens, results: out.map((x) => x.d) };
 }
 
 export function facets(results) {
   const count = (k) => results.reduce((m, d) => (d[k] ? (m[d[k]] = (m[d[k]] || 0) + 1, m) : m), {});
   const roots = results.reduce((m, d) => (m[d.f.root] = (m[d.f.root] || 0) + 1, m), {});
-  return { root: roots, kind: count('kind'), type: count('type'), year: count('year') };
+  return { root: roots, kind: count('kind'), type: count('type'), year: count('year'), course: count('course'), level: count('level') };
+}
+
+/* ---------- spelling ---------- */
+const vocabularies = new WeakMap();
+/** Every word in the archive with how often it occurs, built once per index. */
+function vocabulary(docs) {
+  let v = vocabularies.get(docs);
+  if (!v) {
+    v = new Map();
+    for (const d of docs) for (const w of new Set(`${d.name} ${d.rec} ${d.path}`.split(/\s+/))) if (w.length > 3 && !/\d/.test(w)) v.set(w, (v.get(w) || 0) + 1);
+    vocabularies.set(docs, v);
+  }
+  return v;
+}
+
+/** Edits between two words, counting a swap of neighbours as one; gives up beyond max. */
+export function distance(a, b, max = 2) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev2 = [], prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    let best = i;
+    for (let j = 1; j <= b.length; j++) {
+      let v = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+      row[j] = v;
+      best = Math.min(best, v);
+    }
+    if (best > max) return max + 1;
+    prev2 = prev; prev = row;
+  }
+  return prev[b.length];
+}
+
+/**
+ * A corrected query when nothing matched because of a typo ("termodynamics" -> "thermodynamics"),
+ * or null. Only words found nowhere in the archive are replaced.
+ */
+export function correct(docs, q) {
+  let changed = false;
+  const fixed = tokenize(q).map((t) => {
+    if (t.length < 4 || /\d/.test(t) || docs.some((d) => score(d, [t]))) return t;
+    const max = t.length < 6 ? 1 : 2;
+    let best = null, bestRank = Infinity;
+    for (const [w, n] of vocabulary(docs)) {
+      // compare with the start of longer words too, so a half-typed word can be corrected
+      const d = Math.min(distance(t, w, max), w.length > t.length + 1 ? distance(t, w.slice(0, t.length), max) + 0.5 : Infinity);
+      const rank = d - Math.min(n, 99) / 1000;
+      if (d <= max && rank < bestRank) { best = w; bestRank = rank; }
+    }
+    if (best) changed = true;
+    return best || t;
+  });
+  return changed ? fixed.join(' ') : null;
+}
+
+/** Courses whose code or title matches every word (for "go to course" suggestions). */
+export function findCourses(cmap, q, max = 3) {
+  const tokens = tokenize(q);
+  if (!tokens.length) return [];
+  return [...cmap.values()].filter((c) => c.count).map((c) => {
+    const title = words(c.title), text = `${words(c.id)} ${title}`, sq = squash(c.id);
+    const joined = squash(q);
+    if (joined.length > 2 && sq.includes(joined)) return [c, 3];
+    if (!tokens.every((t) => text.includes(t))) return [c, 0];
+    return [c, title.startsWith(tokens[0]) ? 2 : 1];
+  }).filter(([, s]) => s).sort((a, b) => b[1] - a[1] || natural(a[0].id, b[0].id)).slice(0, max).map(([c]) => c);
 }
 
 /** Split text into [{text, hit}] for highlighting. */

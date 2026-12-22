@@ -7,13 +7,11 @@
 import { CONFIG } from '../config.js';
 import { TAXONOMY } from '../taxonomy.js';
 import { h } from '../lib/dom.js';
-import { courses as loadCourses } from '../services/firebase.js';
+import { natural } from '../lib/titles.js';
+import { courses as loadCourses } from '../services/catalog.js';
 
 const COURSE_RE = /^([A-Z]{2,6})[\s-]?(\d{3,4}[A-Z]?)$/;
 export const normCourse = (v) => { const m = COURSE_RE.exec((v || '').trim().toUpperCase()); return m ? `${m[1]}-${m[2]}` : null; };
-
-let courseCache;
-const getCourses = () => (courseCache ||= loadCourses());
 
 function sessions() {
   const out = [];
@@ -30,7 +28,7 @@ let uid = 0;
  */
 export async function buildMetaForm({ initial = {}, hideTitle = false, lockCollection = false, staff = false, simple = false, onCourse } = {}) {
   const id = `mf${++uid}`;
-  const list = await getCourses().catch(() => []);
+  const list = await loadCourses().then((m) => [...m.values()].sort((a, b) => natural(a.id, b.id)), () => []);
   const byCode = Object.fromEntries(list.map((c) => [c.id, c]));
 
   const f = {

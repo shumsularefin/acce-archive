@@ -42,7 +42,8 @@ function studentCard() {
     h('div', { class: 'field' }, h('label', { for: 'f-session', text: 'Session' }), session),
     h('div', { class: 'field' }, h('label', { for: 'f-id', text: 'Student ID' }), sid)),
   err,
-  h('button', { class: 'btn btn-primary btn-block btn-lg', type: 'submit' }, 'Enter the archive', icon('chevron')));
+  h('button', { class: 'btn btn-primary btn-block btn-lg', type: 'submit' }, 'Enter the archive', icon('chevron')),
+  h('p', { class: 'fine', text: 'Your name, session and ID stay on this device and in the visitor log, which only archive staff can see.' }));
 
   const gErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
 

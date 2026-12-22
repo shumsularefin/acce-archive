@@ -47,7 +47,10 @@ export function render({ root }) {
       h('p', { text: 'Reported material that raises a copyright or privacy concern is withdrawn from public view while it is checked. Withdrawn files are kept privately, not deleted, unless deletion is requested.' })),
 
     section('privacy', 'lock', 'Privacy',
-      ul('Sign-in uses Google. We store your name, email, affiliation and (for students) session and ID to credit contributions and keep the archive for members.',
+      ul('Students enter with their name, session and student ID. Those are kept on the device and logged with the browser type and time of the last visit, so the department knows who uses the archive. Only archive staff can see that log.',
+        'Saved items and recently opened items never leave your device. A shared reading list contains only the items, not your name.',
+        'Requests for material show what was asked and how many people want it, never who asked.',
+        'Sign-in uses Google. We store your name, email, affiliation and (for students) session and ID to credit contributions and keep the archive for members.',
         'Your email is visible only to archive staff. Public records show your name only if you choose to be credited.',
         'Never upload marks, attendance, phone numbers, ID cards or other personal data. Such files are declined or withdrawn.')),
 
