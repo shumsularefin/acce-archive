@@ -150,8 +150,11 @@ test('student enters with name, session and ID (no Google), browses, searches an
   await expect(page.locator('.result').first()).toContainText('Chemical Reaction Engineering term final');
   await page.locator('.search-page .hero-input').fill('seminar');
   await expect(page.locator('.results-head')).toContainText('6');
+  await expect(page.locator('.facet-opt', { hasText: 'Slides' })).toHaveCount(0);   // all six are slides: nothing to filter
+  await page.locator('.search-page .hero-input').fill('');
   await page.locator('.facet-opt', { hasText: 'Slides' }).click();
   await expect(page).toHaveURL(/k=slides/);
+  await expect(page.locator('.result')).toHaveCount(6);
   await noStrayNull(page);
   await shot(page, '04-search');
 
@@ -185,9 +188,11 @@ test('student contributes a file; duplicate is refused', async ({ page }) => {
   await expect(page.locator('.q-item')).toHaveCount(1);
   await expect(page.locator('.q-item input')).toHaveValue('mass transfer notes');
 
+  const form = page.locator('.metaform');
+  await expect(form.locator('select').nth(1)).toHaveValue('lecture');      // guessed from "notes" in the file name
+  await form.locator('select').nth(1).selectOption('');
   await page.getByRole('button', { name: 'Submit for review' }).click();
   await expect(page.locator('.form-error')).toContainText('Choose the material type');
-  const form = page.locator('.metaform');
   await expect(form.locator('select').nth(0)).toHaveValue('bsc');          // most uploads are coursework
   await form.locator('select').nth(1).selectOption('lecture');
   await form.locator('input[list$="-courses"]').fill('acce 1101');
@@ -321,7 +326,7 @@ test('permanent owner builds the team, imports the catalogue and browses it virt
   await expect(page.locator('.lib-group', { hasText: 'General' })).toBeVisible();
   await page.locator('.lib-group', { hasText: 'Year 1 · Term 1' }).click();
   await page.locator('.lib-group', { hasText: 'ACCE-1101 · Chemical Engineering Thermodynamics' }).click();
-  await expect(page).toHaveURL(/#\/library\/bsc\/1-1\/ACCE-1101$/);
+  await expect(page).toHaveURL(/#\/course\/ACCE-1101$/);
   await expect(page.locator('.result')).toHaveCount(2);     // imported lecture + approved submission
   await noStrayNull(page);
   await shot(page, '16-library');
@@ -363,8 +368,110 @@ test('permanent owner builds the team, imports the catalogue and browses it virt
   await page.goto('/#/search?q=acce3101');
   await expect(page.locator('.result').first()).toContainText('Chemical Reaction Engineering term final');
   await page.goto('/#/file/f3');
-  await expect(page).toHaveURL(/#\/library\/qbank\/2023\/ACCE-3101\/final\?item=f3/);
   await expect(page.locator('dialog.modal-preview')).toBeVisible();
+  await expect(page).toHaveURL(/#\/file\/f3$/);              // the address of an open item is its permalink
+  await page.keyboard.press('Escape');
+  await expect(page).toHaveURL(/#\/course\/ACCE-3101$/);     // and closing it leaves you on its course
+});
+
+test('course page, saving, sharing a list, typo search and requests', async ({ page }) => {
+  await wire(page);
+  await page.goto('/');
+  await enterAsStudent(page, 'Md. Karim Hasan', '2021', '21ACE010');
+  await expect(page.locator('.eyebrow', { hasText: 'Welcome back, Karim' })).toBeVisible();
+  await page.locator('.course-card', { hasText: 'ACCE-1101' }).click();
+  await expect(page.getByRole('heading', { name: 'Chemical Engineering Thermodynamics' })).toBeVisible();
+  await expect(page.locator('.result')).toHaveCount(2);
+  await expect(page.locator('.gap-card')).toContainText('question papers');
+
+  // step through the items; Back closes the preview and stays on the page
+  await page.locator('.result-name').first().click();
+  await expect(page.locator('.pv-pos')).toHaveText('1 / 2');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.pv-pos')).toHaveText('2 / 2');
+  await expect(page).toHaveURL(/#\/file\//);
+  await page.goBack();
+  await expect(page.locator('dialog.modal-preview')).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/course\/ACCE-1101$/);
+
+  // saved items survive a reload and never leave the device
+  await page.locator('.result .save-btn').first().click();
+  await expect(page.locator('dialog.modal-preview')).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.result .save-btn[aria-pressed="true"]')).toHaveCount(1);
+  await page.goto('/#/saved');
+  await expect(page.locator('.saved-page .page-head')).toContainText('1 item on this device');
+  await expect(page.locator('.saved-page .type-group').first().locator('.result')).toHaveCount(1);
+  await page.goto('/#/list?n=Exam%20week&i=f3.f1');
+  await expect(page.getByRole('heading', { name: 'Exam week' })).toBeVisible();
+  await expect(page.locator('.result, .cover')).toHaveCount(2);
+
+  // a misspelt word still finds the item, and says what was searched instead
+  await page.goto('/#/search?q=termodynamics');
+  await expect(page.locator('.result').first()).toContainText('Thermodynamics', { ignoreCase: true });
+  await expect(page.locator('.results-head')).toContainText('thermodynamics');
+
+  // requests: anyone reads, a Google account asks and votes, one vote each
+  await page.goto('/#/wanted?course=ACCE-1101');
+  await expect(page.locator('dialog')).toContainText('Sign in with Google');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.coverage')).toContainText('question papers');
+  await signIn(page, { sub: 'karim', email: 'karim@gmail.com', email_verified: true, name: 'Karim Hasan' });
+  await expect(page.locator('.head-signin')).toBeHidden();
+  await page.getByRole('button', { name: 'Ask for something' }).click();
+  await page.locator('#rq-text').fill('Term final questions 2022');
+  await page.locator('#rq-code').fill('acce 1101');
+  await page.getByRole('button', { name: 'Post request' }).click();
+  const wish = page.locator('.wish', { hasText: 'Term final questions 2022' });
+  await expect(wish.locator('.vote')).toHaveAttribute('aria-pressed', 'true');
+  await wish.locator('.vote').click();
+  await expect(wish.locator('.vote b')).toHaveText('0');
+  const stored = h.ctx.fsQuery_('requests', [['courseCode', '==', 'ACCE-1101']])[0];
+  expect(JSON.stringify(stored)).not.toContain('karim@');       // public data, so no address in it
+  await expect(wish.getByRole('link', { name: 'I have it' })).toHaveAttribute('href', /#\/submit\?.*course=ACCE-1101/);
+  await noStrayNull(page);
+});
+
+test('staff check many records at once and resolve a request', async ({ page }) => {
+  await wire(page);
+  await page.goto('/#/signin?next=/admin/catalogue');
+  await signIn(page, { sub: 'owner', email: 'owner@gmail.com', email_verified: true, name: 'Archive Owner' });
+  await expect(page.locator('.bench-row').first()).toBeVisible();
+  await page.getByLabel('Filter records').fill('seminar');
+  await expect(page.locator('.bench-row')).toHaveCount(7);      // six records and "select all"
+  await page.locator('.bench-all input').check();
+  await expect(page.locator('.bench-bar')).toContainText('6 selected');
+  await page.getByRole('button', { name: 'Change details' }).click();
+  await page.locator('#bk-type').selectOption('book');
+  await page.getByRole('button', { name: 'Change 6 records' }).click();
+  await expect(page.locator('.toast-ok', { hasText: '6 records changed' })).toBeVisible();
+  expect(h.ctx.fsGet_('items/m0')).toMatchObject({ curated: true, type: 'book', collection: 'msc' });
+
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Spreadsheet (CSV)' }).click()]);
+  expect(fs.readFileSync(await dl.path(), 'utf8')).toContain('MSc seminar 1');
+
+  await page.goto('/#/wanted');
+  await page.locator('.wish').getByRole('button', { name: 'Resolve' }).click();
+  await page.locator('#rq-item').fill('https://drive.google.com/file/d/nothing/view');
+  await page.getByRole('button', { name: 'Mark as found' }).click();
+  await expect(page.locator('.toast-error')).toContainText('No item');
+  await page.locator('#rq-item').fill('http://127.0.0.1:5055/#/file/f3');
+  await page.getByRole('button', { name: 'Mark as found' }).click();
+  await expect(page.locator('.wish.is-done').getByRole('link', { name: 'Open it' })).toHaveAttribute('href', '#/file/f3');
+});
+
+test('the site still opens with no connection after a first visit', async ({ browser }) => {
+  const ctx = await browser.newContext({ serviceWorkers: 'allow' });
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await enterAsStudent(page, 'Rahim Uddin', '2019', '19ACE021');
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect.poll(() => page.evaluate(async () => (await (await caches.open('acce-shell-v1')).keys()).length)).toBeGreaterThan(30);
+  await ctx.setOffline(true);
+  await page.reload();
+  await expect(page.locator('.hero-title')).toBeVisible();
+  await expect(page.locator('#offline')).toBeVisible();
+  await ctx.close();
 });
 
 test('without Firebase students still get in and browse (graceful fallback)', async ({ page }) => {

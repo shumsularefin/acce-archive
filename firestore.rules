@@ -107,6 +107,33 @@ service cloud.firestore {
         && request.resource.data.status in ['open', 'resolved', 'dismissed'];
     }
 
+    // Requests for missing material. Readable by everyone, so they hold account ids only.
+    match /requests/{id} {
+      allow read: if true;
+      allow create: if verified()
+        && request.resource.data.keys().hasOnly(['text', 'courseCode', 'type', 'uid', 'voters', 'status', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.voters == [request.auth.uid]
+        && str(request.resource.data.text, 5, 160)
+        && (request.resource.data.courseCode == '' || request.resource.data.courseCode.matches('^[A-Z]{2,6}-[0-9]{3,4}[A-Z]?$'))
+        && str(request.resource.data.type, 0, 20)
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time;
+      // one vote per account: people may only add or remove themselves
+      allow update: if verified() && resource.data.status == 'open'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['voters'])
+        && request.resource.data.voters.size() <= 500
+        && request.resource.data.voters.size() == request.resource.data.voters.toSet().size()
+        && (request.resource.data.voters.toSet() == resource.data.voters.toSet().union([request.auth.uid].toSet())
+          || request.resource.data.voters.toSet() == resource.data.voters.toSet().difference([request.auth.uid].toSet()));
+      allow update: if isStaff()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'answer', 'itemId', 'resolvedBy', 'resolvedAt'])
+        && request.resource.data.status in ['open', 'done']
+        && optStr(request.resource.data, 'answer', 300) && optStr(request.resource.data, 'itemId', 120)
+        && request.resource.data.resolvedBy == request.auth.uid;
+      allow delete: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid && resource.data.status == 'open');
+    }
+
     // ---------- public catalogue ----------
     // The catalogue is the archive's source of truth: one record per work, pointing at
     // wherever its bytes live (storage.provider = drive | r2 | url).

@@ -13,18 +13,21 @@
 import { CONFIG } from '../config.js';
 import { TAXONOMY } from '../taxonomy.js';
 import { store } from '../lib/dom.js';
-import { fb, fs, docs, isStaff } from './firebase.js';
+import { fb, fs, docs, initFirebase, isStaff } from './firebase.js';
 import { getIndex } from './drive.js';
 import { inferMeta } from '../lib/infer.js';
+import { deriveCourses, displayTitle } from '../lib/titles.js';
 
 const KEY = 'acce.catalog.v1';
-const SKEW = 120e3;
-const CHUNK_CHARS = 700_000;                 // keep each snapshot document well under Firestore's 1 MiB                         // overlap for client/server clock differences
+const CHUNK_CHARS = 700_000;                 // keep each snapshot document well under Firestore's 1 MiB
+const SYNC_EVERY = 120e3;                    // visitors: look for changes at most this often while they click around
+const FIRST_LOAD_MS = 9000;                  // first visit on a poor connection: then fall back to the Drive folders
 const TIME_FIELDS = ['approvedAt', 'updatedAt', 'withdrawnAt'];
 
-let mem = null;                              // {items: Map<id, item>, live, snapVersion, cursor, snapshot}
-let syncing = null;
-let courseMap = null;
+let mem = null;                              // {items: Map<id, item>, live, snapVersion, cursor, snapshot, courses}
+let syncing = null, lastSync = 0;
+let courseMap = null, courseStamp = '';
+let curatedCourses = null;                   // the courses collection, only read before there is a snapshot
 
 function plain(id, data) {
   const o = { id, ...data };
@@ -42,56 +45,82 @@ function restore() {
   if (c?.items) mem = { items: new Map(c.items.map((i) => [i.id, i])), live: !!c.live, snapVersion: c.snapVersion || 0, cursor: c.cursor || 0, snapshot: c.snapshot || null, courses: c.courses || [] };
 }
 
+/** Time of the newest edit in a set of records: where the next incremental read starts. */
+export const newestEdit = (items) => { let t = 0; for (const i of items) t = Math.max(t, i.updatedAt || 0); return t; };
+
 /**
  * Bring the local copy up to date. Resolves to the Map of records, or null without Firebase.
  * full: read every record directly (staff tools only - costs one read per record).
+ * Rejects when the server cannot be reached; the local copy is then left as it was.
  */
 export function syncCatalog({ full = false } = {}) {
   if (!fb.ready) return Promise.resolve(null);
-  syncing ||= (async () => {
-    const F = fs();
-    restore();
-    // config/catalog: live = browse from the catalogue (switched on by the first import, so a lone
-    // approved submission never hides uncatalogued Drive files); snapshot = the published pack.
-    const cfg = (await F.getDoc(F.doc(fb.db, 'config', 'catalog')).catch(() => null))?.data?.() || {};
-    const live = !!cfg.live;
-    const snap = cfg.snapshot ? { version: cfg.snapshot.version, chunks: cfg.snapshot.chunks || 0, builtAt: cfg.snapshot.builtAt?.toMillis?.() || 0, count: cfg.snapshot.count || 0 } : null;
+  if (syncing && !full) return syncing;
+  // a full read must not be answered by an incremental one already under way
+  const run = (syncing || Promise.resolve()).catch(() => {}).then(() => syncNow(full)).finally(() => { if (syncing === run) syncing = null; });
+  return (syncing = run);
+}
 
-    if (full) {
-      const all = await F.getDocs(F.collection(fb.db, 'items'));
-      mem = { items: new Map(all.docs.map((d) => [d.id, plain(d.id, d.data())])), live, snapVersion: 0, cursor: 0, snapshot: snap, courses: mem?.courses || [] };
-    } else if (!live) {
-      mem = { ...(mem || { items: new Map(), snapVersion: 0, cursor: 0 }), live, snapshot: snap };
-    } else if (snap?.version) {
-      if (!mem || mem.snapVersion !== snap.version) {
-        const docsIn = await Promise.all(Array.from({ length: snap.chunks }, (_, i) => F.getDoc(F.doc(fb.db, 'catalogue', String(i)))));
-        const items = new Map();
-        for (const d of docsIn) for (const it of d.data()?.items || []) items.set(it.id, it);
-        mem = { items, live, snapVersion: snap.version, cursor: snap.builtAt, snapshot: snap, courses: docsIn[0]?.data()?.courses || [] };
-        courseMap = null;
-      }
-      // records edited since the snapshot (or since this browser last looked)
-      let since = Math.max((mem.cursor || snap.builtAt) - SKEW, 0);
-      for (;;) {
-        const q = await F.getDocs(F.query(F.collection(fb.db, 'items'), F.where('updatedAt', '>', F.Timestamp.fromMillis(since)), F.orderBy('updatedAt'), F.limit(500)));
-        for (const d of q.docs) { const it = plain(d.id, d.data()); mem.items.set(d.id, it); mem.cursor = Math.max(mem.cursor || 0, it.updatedAt || 0); }
-        if (q.size < 500) break;
-        since = q.docs[q.size - 1].data().updatedAt.toMillis();
-      }
-      mem.live = live; mem.snapshot = snap;
-    } else if (!isStaff()) {
-      // live but no snapshot yet: visitors keep browsing the Drive folders rather than reading
-      // every record one by one (which would use up the free Firestore quota in a day)
-      mem = { ...(mem || { items: new Map(), snapVersion: 0, cursor: 0 }), live: false, snapshot: null };
-    } else {
-      // staff, live but no snapshot published yet (only until an admin opens the Catalogue tab)
-      const all = await F.getDocs(F.collection(fb.db, 'items'));
-      mem = { items: new Map(all.docs.map((d) => [d.id, plain(d.id, d.data())])), live, snapVersion: 0, cursor: 0, snapshot: null };
+const readAll = async (F) => new Map((await F.getDocs(F.collection(fb.db, 'items'))).docs.map((d) => [d.id, plain(d.id, d.data())]));
+
+async function syncNow(full) {
+  const F = fs();
+  restore();
+  const before = signature();
+  // config/catalog: live = browse from the catalogue (switched on by the first import, so a lone
+  // approved submission never hides uncatalogued Drive files); snapshot = the published pack.
+  const cfg = (await F.getDoc(F.doc(fb.db, 'config', 'catalog'))).data() || {};
+  const live = !!cfg.live;
+  const snap = cfg.snapshot ? { version: cfg.snapshot.version, chunks: cfg.snapshot.chunks || 0, builtAt: cfg.snapshot.builtAt?.toMillis?.() || 0, count: cfg.snapshot.count || 0, cursor: cfg.snapshot.cursor || 0 } : null;
+  const empty = () => ({ items: new Map(), snapVersion: 0, cursor: 0, courses: [] });
+
+  if (full) {
+    const items = await readAll(F);
+    // up to date with the published snapshot too, so the next sync has nothing to download again
+    mem = { items, live, snapVersion: mem?.snapVersion || 0, cursor: newestEdit(items.values()), snapshot: snap, courses: mem?.courses || [] };
+  } else if (!live) {
+    mem = { ...(mem || empty()), live, snapshot: snap };
+  } else if (snap?.version) {
+    if (!mem || mem.snapVersion !== snap.version) {
+      const docsIn = await Promise.all(Array.from({ length: snap.chunks }, (_, i) => F.getDoc(F.doc(fb.db, 'catalogue', String(i)))));
+      const items = new Map();
+      for (const d of docsIn) for (const it of d.data()?.items || []) items.set(it.id, it);
+      // The cursor is the newest edit the snapshot contains, not the time it was built: an import writes
+      // every record seconds before publishing, and those must not be read again by each visitor.
+      mem = { items, live, snapVersion: snap.version, cursor: snap.cursor || newestEdit(items.values()) || snap.builtAt, snapshot: snap, courses: docsIn[0]?.data()?.courses || [] };
     }
-    persist();
-    return mem.items;
-  })().finally(() => { syncing = null; });
-  return syncing;
+    // records edited since the snapshot (or since this browser last looked)
+    let last = null;
+    for (;;) {
+      const from = last ? F.startAfter(last) : F.startAt(F.Timestamp.fromMillis((mem.cursor || 0) + 1));
+      const q = await F.getDocs(F.query(F.collection(fb.db, 'items'), F.orderBy('updatedAt'), from, F.limit(500)));
+      for (const d of q.docs) mem.items.set(d.id, plain(d.id, d.data()));
+      if (q.size) last = q.docs[q.size - 1];
+      if (q.size < 500) break;
+    }
+    if (last) mem.cursor = Math.max(mem.cursor || 0, last.data().updatedAt.toMillis());
+    mem.live = live; mem.snapshot = snap;
+  } else if (!isStaff()) {
+    // live but no snapshot yet: visitors keep browsing the Drive folders rather than reading
+    // every record one by one (which would use up the free Firestore quota in a day)
+    mem = { ...(mem || empty()), live: false, snapshot: null };
+  } else {
+    // staff, live but no snapshot published yet (only until an admin opens the Catalogue tab)
+    const items = await readAll(F);
+    mem = { items, live, snapVersion: 0, cursor: newestEdit(items.values()), snapshot: null, courses: mem?.courses || [] };
+  }
+  lastSync = Date.now();
+  persist();
+  if (signature() !== before) announce();
+  return mem.items;
+}
+
+const signature = () => (mem ? `${mem.live}|${mem.snapVersion}|${mem.cursor}|${mem.items.size}` : '');
+const announce = () => window.dispatchEvent(new Event('acce:catalog'));
+/** Call fn when newer records arrive after a page was drawn from the saved copy. Returns the unsubscribe. */
+export function onCatalogChange(fn) {
+  window.addEventListener('acce:catalog', fn);
+  return () => window.removeEventListener('acce:catalog', fn);
 }
 
 /** Records changed since the published snapshot (staff: decides when to republish). */
@@ -122,11 +151,11 @@ export async function publishSnapshot() {
   if (cur.length || !chunks.length) chunks.push(cur);
   const version = Date.now();
   // course titles travel in the first chunk, so visitors never read the courses collection
-  const courseList = docs(await F.getDocs(F.collection(fb.db, 'courses'))).map(({ id, title, level, program, active }) => ({ id, title: title || '', level: level || '', program: program || '', active: active !== false }));
+  const courseList = docs(await F.getDocs(F.collection(fb.db, 'courses'))).map(({ id, title, level, program, active, curricula }) => ({ id, title: title || '', level: level || '', program: program || '', active: active !== false, curricula: curricula || [] }));
   for (let i = 0; i < chunks.length; i++) await F.setDoc(F.doc(fb.db, 'catalogue', String(i)), i === 0 ? { version, items: chunks[i], courses: courseList } : { version, items: chunks[i] });
   const old = mem?.snapshot?.chunks || 0;
   await F.setDoc(F.doc(fb.db, 'config', 'catalog'), {
-    snapshot: { version, chunks: chunks.length, count: list.length, builtAt: F.serverTimestamp() },
+    snapshot: { version, chunks: chunks.length, count: list.length, builtAt: F.serverTimestamp(), cursor: newestEdit(items.values()) },
     updatedAt: F.serverTimestamp(), updatedBy: fb.user.email
   }, { merge: true });
   for (let i = chunks.length; i < old; i++) await F.deleteDoc(F.doc(fb.db, 'catalogue', String(i))).catch(() => {});
@@ -141,10 +170,24 @@ function compact(it) {
   return rest;
 }
 
-/** Published records, synced. Empty when Firebase is unavailable or the catalogue is not switched on yet. */
-export async function loadCatalog(opts) {
-  try { await syncCatalog(opts); } catch (e) { console.warn('Catalogue sync failed', e); restore(); }
-  return mem?.live ? [...mem.items.values()].filter((i) => i.status === 'published') : [];
+const published = () => (mem?.live ? [...mem.items.values()].filter((i) => i.status === 'published') : []);
+
+/**
+ * Published records. A copy saved on this device is returned at once and refreshed in the
+ * background (onCatalogChange tells the page if anything is new); otherwise the first download
+ * is awaited. Empty when the catalogue is not switched on yet or cannot be reached.
+ * fresh: wait for the latest edits. full: staff, re-read every record.
+ */
+export async function loadCatalog({ fresh = false, full = false } = {}) {
+  restore();
+  const sync = () => initFirebase().then(() => syncCatalog({ full })).catch((e) => { console.info('Catalogue not refreshed:', e.code || e.message); });
+  if (mem && !mem.live && !fresh && !full && !isStaff() && Date.now() - lastSync < SYNC_EVERY) return [];   // just asked: still off
+  if (mem?.live && mem.items.size && !fresh && !full) {
+    if (isStaff() || Date.now() - lastSync > SYNC_EVERY) sync();
+  } else {
+    await Promise.race([sync(), new Promise((r) => setTimeout(r, FIRST_LOAD_MS))]);
+  }
+  return published();
 }
 
 export const catalogLive = () => !!mem?.live;
@@ -174,7 +217,7 @@ export function recordFor(id) { restore(); return mem?.items.get(id) || null; }
 export async function getItem(id) {
   restore();
   if (mem?.items.has(id)) return mem.items.get(id);
-  if (!fb.ready) return null;
+  if (!(await initFirebase())) return null;
   const F = fs();
   try { const s = await F.getDoc(F.doc(fb.db, 'items', id)); return s.exists() ? plain(s.id, s.data()) : null; } catch { return null; }
 }
@@ -185,20 +228,47 @@ export async function saveItem(id, patch) {
   await F.setDoc(F.doc(fb.db, 'items', id), { ...patch, updatedAt: F.serverTimestamp(), updatedBy: fb.user.email }, { merge: true });
   const s = await F.getDoc(F.doc(fb.db, 'items', id));
   restore();
-  if (mem) { mem.items.set(id, plain(id, s.data())); persist(); }
+  if (mem) { mem.items.set(id, plain(id, s.data())); courseMap = null; persist(); }
 }
 
-/** Course titles: from the snapshot when there is one (no reads), else the courses collection. */
-export async function courses() {
-  if (courseMap) return courseMap;
+/** The same edit to many records (admins). patch may be a function of the record. */
+export async function saveItems(ids, patch, onProgress) {
+  const F = fs();
   restore();
-  if (mem?.courses?.length) return (courseMap = new Map(mem.courses.map((c) => [c.id, c])));
-  if (!fb.ready || mem?.snapshot) return (courseMap = new Map());
-  try {
+  for (let i = 0; i < ids.length; i += 400) {
+    const batch = F.writeBatch(fb.db);
+    for (const id of ids.slice(i, i + 400)) {
+      const p = typeof patch === 'function' ? patch(mem?.items.get(id)) : patch;
+      batch.set(F.doc(fb.db, 'items', id), { ...p, updatedAt: F.serverTimestamp(), updatedBy: fb.user.email }, { merge: true });
+    }
+    await batch.commit();
+    onProgress?.(Math.min(i + 400, ids.length), ids.length);
+  }
+  courseMap = null;
+  await syncCatalog();
+}
+
+/**
+ * Every course, as Map code -> {id, title, level, count, types…}: the titles staff entered, filled
+ * in from the records and folder names. No reads once there is a snapshot.
+ */
+export async function courses() {
+  restore();
+  let curated = mem?.courses || [];
+  if (!curated.length && fb.ready && !mem?.snapshot) {
     const F = fs();
-    courseMap = new Map(docs(await F.getDocs(F.collection(fb.db, 'courses'))).map((c) => [c.id, c]));
-  } catch { courseMap = new Map(); }
+    curatedCourses ||= F.getDocs(F.collection(fb.db, 'courses')).then(docs, () => { curatedCourses = null; return []; });
+    curated = await curatedCourses;
+  }
+  const stamp = `${signature()}|${curated.length}`;
+  if (!courseMap || courseStamp !== stamp) { courseMap = deriveCourses(published(), curated); courseStamp = stamp; }
   return courseMap;
+}
+
+/** Records and courses together. Courses come from the records, so they must be asked for second. */
+export async function loadLibrary(opts) {
+  const items = await loadCatalog(opts);
+  return [items, await courses()];
 }
 
 /* ---------- virtual hierarchy ---------- */
@@ -226,13 +296,18 @@ export function libraryHref(item) {
   return `#/library/${item.collection}/${dimsFor(item.collection).map((d) => encodeURIComponent(dimValue(item, d))).join('/')}`;
 }
 
+/** The page a record is best seen on: its course when it has one, else its place in the library. */
+export const courseHref = (code) => `#/course/${encodeURIComponent(code)}`;
+export const itemHref = (item) => (item.courseCode ? courseHref(item.courseCode) : libraryHref(item));
+
 /** Catalogue record -> the entry shape the preview, search and lists use. */
 export function toEntry(it, cmap) {
   const link = it.kind === 'link';
   const dims = dimsFor(it.collection);
   return {
     id: it.id, item: it, storage: it.storage,
-    name: it.title, fileName: it.file?.name || '',
+    name: displayTitle(it, cmap?.get(it.courseCode)), fileName: it.file?.name || '',
+    courseTitle: cmap?.get(it.courseCode)?.title || it.courseTitle || '',
     mimeType: link ? 'link' : it.file?.mime || '', kind: link ? 'link' : undefined,
     size: it.file?.size || 0,
     createdTime: it.approvedAt ? new Date(it.approvedAt).toISOString() : '',
@@ -245,12 +320,23 @@ export function toEntry(it, cmap) {
 }
 
 /* ---------- import from Drive (admins) ---------- */
+/** The inferred fields that differ from an unchecked record. Never blanks out something already known. */
+export function betterGuess(record, inferred) {
+  const out = {};
+  for (const [k, v] of Object.entries(inferred)) {
+    const blank = v === '' || v === null || v === false || (Array.isArray(v) && !v.length);
+    if (!blank && JSON.stringify(v) !== JSON.stringify(record[k])) out[k] = v;
+  }
+  return out;
+}
+
 /**
  * Catalogue every file in the public Drive folders. New files get inferred metadata
- * (curated:false); known files only get their file facts refreshed, so staff edits are
- * never overwritten; files that disappeared from Drive are marked status:"missing".
+ * (curated:false); records nobody has checked yet are inferred again, so better guesses reach
+ * them too; checked records only get their file facts refreshed, so staff edits are never
+ * overwritten; files that disappeared from Drive are marked status:"missing".
  */
-export async function importFromDrive(onProgress) {
+export async function importFromDrive(onProgress, { allowMissing = false } = {}) {
   const F = fs();
   onProgress?.({ phase: 'crawl', files: 0 });
   const idx = await getIndex({ fresh: true, onProgress: (p) => onProgress?.({ phase: 'crawl', files: p.files }) });
@@ -269,9 +355,10 @@ export async function importFromDrive(onProgress) {
         approvedAt: f.createdTime ? F.Timestamp.fromDate(new Date(f.createdTime)) : F.serverTimestamp() }]);
       added++;
     } else {
-      const changed = ex.file?.name !== file.name || ex.file?.size !== file.size || ex.legacyPath !== facts.legacyPath || ex.status === 'missing';
+      const guess = ex.curated === false && ex.source === 'import' ? betterGuess(ex, inferMeta(f)) : {};
+      const changed = Object.keys(guess).length || ex.file?.name !== file.name || ex.file?.size !== file.size || ex.legacyPath !== facts.legacyPath || ex.status === 'missing';
       if (changed) {
-        writes.push([f.id, { ...facts, ...(ex.status === 'missing' ? { status: 'published' } : {}), ...(ex.curated ? {} : { title: inferMeta(f).title }) }]);
+        writes.push([f.id, { ...facts, ...(ex.status === 'missing' ? { status: 'published' } : {}), ...guess }]);
         updated++;
       }
     }
@@ -281,6 +368,14 @@ export async function importFromDrive(onProgress) {
       writes.push([ex.id, { status: 'missing' }]);
       missing++;
     }
+  }
+
+  // Drive answers with empty folders when sharing is switched off: do not empty the archive for that
+  const known = [...existing.values()].filter((i) => i.storage?.provider === 'drive' && i.kind === 'file' && i.status === 'published').length;
+  if (!allowMissing && missing > 10 && missing > known * 0.3) {
+    const err = new Error(`${missing} of ${known} catalogued files were not found in Drive. Usually that means a folder is no longer shared with “Anyone with the link”. Nothing was changed.`);
+    err.code = 'mass-missing';
+    throw err;
   }
 
   for (let i = 0; i < writes.length; i += 400) {

@@ -10,13 +10,18 @@ Departmental archive for the Department of Applied Chemistry and Chemical Engine
 - **Virtual library:** collection → year/term → course → material type, generated from metadata, with a curriculum filter. One work can sit under several curricula without duplicates.
 - **Import / sync from Drive:** existing files are catalogued automatically, with details inferred from file and folder names, then refined by staff.
 - **Browse** the original Drive folders as before: breadcrumbs, sorting, filtering, list or grid view, and shareable deep links to any folder or file.
-- **Search everything** at once, instantly, with facets (collection, material type, format, year) and course-code-aware matching. Press <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere.
-- **Preview** files inline, then download, open in Drive, copy a permalink, copy a citation, or report a problem.
+- **Course pages** (`#/course/ACCE-301`): everything for one course on one shareable page, grouped by material with book covers, what is still missing, and the previous and next course.
+- **Home that knows you:** find your course by term, continue where you left off, and see what is new since your last visit.
+- **Saved items and reading lists:** keep items on the device, no account needed, and share a list as a link.
+- **Wanted** (`#/wanted`): gaps worked out from the catalogue, plus requests from students that others can back with a vote and staff can resolve.
+- **Search everything** at once, instantly, with facets (collection, course, year/term, material type, format, year), course-code-aware matching and typo correction. Press <kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd> anywhere.
+- **Preview** files inline, step through a list with the arrow keys, then download, open in Drive, copy a permalink, copy a citation, or report a problem.
 - **Student entry as before:** name + session + student ID, checked on the device, with each visit logged. No Google account needed to browse or download. **Google sign-in** is optional, for contributors and staff; a student who signs in gets their profile filled from their student details.
 - **Free-plan friendly:** files download straight from Google Drive (never through Firebase), and the catalogue is published as a compact snapshot, so a visit costs about 2 Firestore reads. See [docs/STORAGE.md](docs/STORAGE.md#staying-on-the-free-spark-plan).
 - **Contribute:** drag-and-drop batch uploads or links, a guided metadata form, a rights declaration, resumable chunked uploads with progress, and duplicate detection before upload.
 - **Review dashboard:** queue with inline preview, metadata correction, a folder picker with per-course filing suggestions, consistent renaming, approve or decline with a note, and email notices to contributors.
-- **Curation:** edit any catalogue record, take files down, handle reports, keep a course catalogue across curriculum changes, block abusive contributors, and view a full audit log.
+- **Works offline:** after the first visit the site opens without a connection, with the catalogue saved on the device. The files themselves still need the internet.
+- **Curation:** edit any catalogue record or many at once, spot likely duplicates, export the catalogue (JSON or CSV), fill the course list from the catalogue, take files down, handle reports, keep a course catalogue across curriculum changes, block abusive contributors, and view a full audit log.
 - **Team roles:** a permanent owner (muhammadshamsularefin01@gmail.com) adds owners, **admins** (curation) and **reviewers** (moderation) from the dashboard.
 - **Storage management:** quota meter, largest files, size and rate limits, automatic upload pause before the quota runs out, and nightly clean-up.
 - **Sign-in that is always one click away:** a *Sign in* button in the top bar, a sign-in page (`#/signin`) with separate paths for contributors and for staff, and a *Staff & editor sign-in* link in the footer. After signing in you land where you were going (the dashboard, the upload page…). Signed-in staff reach the dashboard from the top bar or the account menu.

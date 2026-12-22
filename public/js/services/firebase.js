@@ -15,6 +15,7 @@ export const fb = {
   user: null,        // Firebase user
   profile: null,     // users/{uid} document data
   role: null,        // 'reviewer' | 'admin' | 'owner' | null
+  settled: false,    // the first init attempt has finished (either way)
   error: null
 };
 
@@ -61,7 +62,9 @@ export function initFirebase() {
     } catch (e) {
       console.warn('Firebase unavailable:', e);
       fb.error = e.message;
+      initPromise = null;            // a dropped connection should not switch sign-in off until the next reload
     }
+    fb.settled = true;
     return fb.ready;
   })();
   return initPromise;
@@ -172,25 +175,14 @@ export function getSettings({ fresh = false } = {}) {
   return settingsPromise;
 }
 
-export async function linkItemsIn(folderId) {
-  if (!fb.ready) return [];
-  try {
-    const q = F.query(F.collection(fb.db, 'items'), F.where('kind', '==', 'link'), F.where('folderId', '==', folderId));
-    return docs(await F.getDocs(q)).filter((d) => d.status === 'published');
-  } catch { return []; }
-}
-
 export async function allLinkItems() {
   if (!fb.ready) return [];
   try {
     const q = F.query(F.collection(fb.db, 'items'), F.where('kind', '==', 'link'), F.limit(500));
-    return docs(await F.getDocs(q)).filter((d) => d.status === 'published');
+    // links are a small extra next to the Drive files: never hold search back for them
+    const snap = await Promise.race([F.getDocs(q), new Promise((r) => setTimeout(r, 3000))]);
+    return snap ? docs(snap).filter((d) => d.status === 'published') : [];
   } catch { return []; }
-}
-
-export async function courses() {
-  if (!fb.ready) return [];
-  try { return docs(await F.getDocs(F.collection(fb.db, 'courses'))); } catch { return []; }
 }
 
 export async function report(file, reason, details) {

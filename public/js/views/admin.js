@@ -6,12 +6,13 @@
    ============================================================ */
 import { CONFIG } from '../config.js';
 import { TAXONOMY } from '../taxonomy.js';
-import { h, icon, fmtSize, fmtDate, fmtSession, relTime, plural, toast, ask, modal, emptyState, skeletonRows, copyText, fill } from '../lib/dom.js';
+import { h, icon, fmtSize, fmtDate, fmtSession, relTime, plural, toast, ask, modal, emptyState, skeletonRows, copyText, fill, debounce } from '../lib/dom.js';
 import { fb, fs, docs, isAdmin, isOwner, isRootOwner, getSettings, fsMessage } from '../services/firebase.js';
 import { call, backendReady, isServiceUrl, serviceUrlFromCode, useServiceUrl } from '../services/backend.js';
 import { listFolder, isFolder, previewUrl, getIndex, cachedIndex, clearListingCache } from '../services/drive.js';
 import { buildDocs, search } from '../lib/search.js';
-import { buildMetaForm } from './metaform.js';
+import { buildMetaForm, normCourse } from './metaform.js';
+import { natural } from '../lib/titles.js';
 import { statusPill, STATUS } from './my.js';
 import { fileIcon, openPreview } from './preview.js';
 
@@ -20,6 +21,7 @@ const TABS = [
   { key: 'review', label: 'Review queue', ic: 'inbox' },
   { key: 'submissions', label: 'Submissions', ic: 'layers' },
   { key: 'reports', label: 'Reports', ic: 'flag' },
+  { key: 'wanted', label: 'Requests', ic: 'question', href: '#/wanted' },
   { key: 'catalogue', label: 'Catalogue', ic: 'database', admin: true },
   { key: 'courses', label: 'Courses', ic: 'book', admin: true },
   { key: 'people', label: 'People', ic: 'users', admin: true },
@@ -29,7 +31,7 @@ const TABS = [
 
 export function render({ root, params, navigate }) {
   const tabs = TABS.filter((t) => !t.admin || isAdmin());
-  const tab = tabs.find((t) => t.key === params[0])?.key || 'overview';
+  const tab = tabs.find((t) => t.key === params[0] && !t.href)?.key || 'overview';
   const panel = h('div', { class: 'admin-panel' });
   const cleanups = [];
 
@@ -39,7 +41,7 @@ export function render({ root, params, navigate }) {
       backendReady() ? null : h('a', { class: 'pill pill-warn', href: '#/admin/settings', title: 'Connect the upload service in Settings' }, icon('alert'), 'Uploads not connected')),
     h('div', { class: 'admin-layout' },
       h('nav', { class: 'admin-tabs glass', 'aria-label': 'Dashboard sections' }, tabs.map((t) =>
-        h('a', { href: `#/admin/${t.key}`, class: t.key === tab ? 'active' : '', 'aria-current': t.key === tab ? 'page' : null }, icon(t.ic), h('span', { text: t.label }),
+        h('a', { href: t.href || `#/admin/${t.key}`, class: t.key === tab ? 'active' : '', 'aria-current': t.key === tab ? 'page' : null }, icon(t.ic), h('span', { text: t.label }),
           t.key === 'review' ? h('b', { class: 'tab-count', id: 'q-count' }) : null))),
       panel)));
 
@@ -329,7 +331,7 @@ function reports({ panel, F, add }) {
       h('div', { class: 'row-between' }, h('div', {}, h('h3', { text: r.fileName || r.fileId }), h('p', { class: 'muted small', text: `${r.reason} · ${r.email} · ${relTime(r.createdAt)}` })), h('span', { class: 'pill pill-warn', text: r.reason })),
       r.details ? h('p', { class: 'pre', text: r.details }) : null,
       h('div', { class: 'row-end' },
-        r.fileId.startsWith('link-') ? null : h('a', { class: 'btn btn-quiet btn-sm', href: `#/file/${r.fileId}` }, icon('eye'), 'Open'),
+        h('a', { class: 'btn btn-quiet btn-sm', href: `#/file/${r.fileId}` }, icon('eye'), 'Open'),
         h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => resolve(r, 'dismissed') }, 'Dismiss'),
         h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => resolve(r, 'resolved') }, icon('check'), 'Mark fixed'),
         isAdmin() && backendReady() ? h('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: () => takedown(r) }, icon('trash'), 'Take down') : null)))
@@ -352,9 +354,11 @@ function reports({ panel, F, add }) {
 
 /* ================= catalogue ================= */
 async function catalogue({ panel }) {
-  const { syncCatalog, allRecords, importFromDrive, toEntry, courses: loadCourses, catalogLive, setCatalogLive, publishSnapshot, changesSinceSnapshot, snapshotInfo } = await import('../services/catalog.js');
+  const { syncCatalog, allRecords, importFromDrive, saveItems, toEntry, courses: loadCourses, catalogLive, setCatalogLive, publishSnapshot, changesSinceSnapshot, snapshotInfo } = await import('../services/catalog.js');
   const { PROVIDER_LABEL } = await import('../services/storage.js');
   const statsBox = h('div', { class: 'tiles' });
+  const bench = h('div', { class: 'card glass stack' });
+  let draft = { show: 'review', q: '', col: '' }, picked = new Set();
   const out = h('pre', { class: 'console', hidden: true });
   const lists = h('div', { class: 'grid-2 gap' });
   const run = h('button', { class: 'btn btn-primary', type: 'button' }, icon('refresh'), 'Import / sync from Drive');
@@ -375,12 +379,12 @@ async function catalogue({ panel }) {
     h('div', { class: 'card glass stack' },
       h('h2', {}, icon('database'), 'The catalogue is the source of truth'),
       h('p', { class: 'muted small', text: 'Every work has one record with its details and a pointer to where its bytes live (Google Drive today; Cloudflare R2 or an external link work too). Browsing, search and permalinks are built from these records, so re-filing is a metadata edit and files can change storage without breaking links.' }),
-      h('p', { class: 'muted small', text: 'Import / sync crawls the public Drive folders: new files get a record with details inferred from their names and folders (marked “needs review”), renamed or moved files are updated, and files gone from Drive are marked missing. Records you have edited are never overwritten. Safe to run any time.' }),
+      h('p', { class: 'muted small', text: 'Import / sync crawls the public Drive folders: new files get a record with details inferred from their names and folders (marked “needs review”), records nobody has checked yet get improved guesses, renamed or moved files are updated, and files gone from Drive are marked missing. Records you have edited are never overwritten. Safe to run any time.' }),
       h('div', { class: 'row-between' }, h('label', { class: 'check' }, liveBox, h('span', { text: 'Use the catalogue for browsing and search (switched on by the first import)' })), run),
       h('div', { class: 'row-between' }, snapLine, publish),
       h('p', { class: 'fine', text: 'Visitors read the published snapshot (a few documents) plus records edited since, so a visit costs about 2 Firestore reads however large the archive grows. Republish after big edits; it also happens automatically here when more than 25 records have changed.' }),
       out),
-    statsBox, lists);
+    statsBox, bench, lists);
 
   async function draw() {
     await syncCatalog({ full: true }).catch(() => {});
@@ -401,19 +405,100 @@ async function catalogue({ panel }) {
     const listCard = (heading, ic, rows, empty) => h('div', { class: 'card glass' }, h('h2', {}, icon(ic), heading),
       rows.length ? h('div', { class: 'mini-list' }, rows.slice(0, 40).map((i) => h('button', { type: 'button', class: 'mini-row', onclick: () => openPreview(toEntry(i, cmap), { onChanged: draw }) },
         fileIcon(toEntry(i, cmap)), h('span', { class: 'ellipsis', text: i.title }), h('b', { text: TAXONOMY.types[i.type] || i.type || '' })))) : h('p', { class: 'muted small', text: empty }),
-      rows.length > 40 ? h('p', { class: 'fine', text: `…and ${rows.length - 40} more. Use the Library or Search to work through them.` }) : null);
+      rows.length > 40 ? h('p', { class: 'fine', text: `…and ${rows.length - 40} more.` }) : null);
+    drawBench(all, cmap);
+    const twins = duplicates(all);
     fill(lists,
-      listCard('Needs review', 'edit', all.filter((i) => i.status === 'published' && i.curated === false), 'Every record has been checked by staff.'),
       h('div', { class: 'stack' },
-        listCard('Missing from storage', 'alert', all.filter((i) => i.status === 'missing'), 'Every record points at a file that exists.'),
+        h('div', { class: 'card glass' }, h('h2', {}, icon('copy'), 'Possible duplicates'),
+          twins.length ? [h('p', { class: 'muted small', text: 'Files of exactly the same size and format. Open each pair before taking one down.' }),
+            h('div', { class: 'mini-list' }, twins.slice(0, 20).map((g) => h('div', { class: 'twin' }, g.map((i) => h('button', { type: 'button', class: 'mini-row', onclick: () => openPreview(toEntry(i, cmap), { onChanged: draw, list: g.map((x) => toEntry(x, cmap)) }) },
+              fileIcon(toEntry(i, cmap)), h('span', { class: 'ellipsis', text: toEntry(i, cmap).name }), h('b', { text: `${i.courseCode || '-'} · ${fmtSize(i.file.size)}` }))))))]
+            : h('p', { class: 'muted small', text: 'No two files look the same.' })),
+        listCard('Missing from storage', 'alert', all.filter((i) => i.status === 'missing'), 'Every record points at a file that exists.')),
+      h('div', { class: 'stack' },
+        h('div', { class: 'card glass stack' }, h('h2', {}, icon('download'), 'Backup'),
+          h('p', { class: 'muted small', text: 'The catalogue is hours of people’s work. Keep a copy somewhere outside Google now and then.' }),
+          h('div', { class: 'chip-row' },
+            h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => download('json', JSON.stringify({ exportedAt: new Date().toISOString(), items: all, courses: [...cmap.values()] }, null, 1)) }, 'Everything (JSON)'),
+            h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => download('csv', toCsv(all)) }, 'Spreadsheet (CSV)'))),
         h('div', { class: 'card glass' }, h('h2', {}, icon('layers'), 'Storage providers'),
           h('div', { class: 'mini-list' }, Object.entries(providers).map(([p, c]) => h('div', { class: 'mini-row' }, h('span', { class: 'ellipsis', text: PROVIDER_LABEL[p] || p }), h('b', { text: plural(c, 'record') })))))));
+  }
+
+  /* ---------- work through many records at once ---------- */
+  function drawBench(all, cmap) {
+    const published = all.filter((i) => i.status === 'published');
+    const text = (i) => `${i.title} ${i.file?.name || ''} ${i.courseCode} ${cmap.get(i.courseCode)?.title || ''} ${i.legacyPath || ''}`.toLowerCase();
+    const matching = () => published.filter((i) => (draft.show === 'all' || i.curated === false) && (!draft.col || i.type === draft.col) && draft.q.toLowerCase().split(/\s+/).every((w) => text(i).includes(w)))
+      .sort((a, b) => natural(a.courseCode || '~', b.courseCode || '~') || natural(a.title, b.title));
+    picked = new Set([...picked].filter((id) => published.some((i) => i.id === id)));
+    const rows = h('div', { class: 'bench-rows' });
+    const bar = h('div', { class: 'bench-bar' });
+    const show = h('select', { class: 'input input-sm', 'aria-label': 'Which records', onchange: (e) => { draft.show = e.target.value; paint(); } }, h('option', { value: 'review', text: 'Not checked yet' }), h('option', { value: 'all', text: 'All published' }));
+    show.value = draft.show;
+    const kind = h('select', { class: 'input input-sm', 'aria-label': 'Type', onchange: (e) => { draft.col = e.target.value; paint(); } }, h('option', { value: '', text: 'Every type' }), Object.entries(TAXONOMY.types).map(([k, v]) => h('option', { value: k, text: v })));
+    kind.value = draft.col;
+    const q = h('input', { class: 'input input-sm', type: 'search', placeholder: 'Course, title or folder', 'aria-label': 'Filter records', value: draft.q, oninput: debounce(() => { draft.q = q.value.trim(); paint(); }, 150) });
+
+    function paint() {
+      const list = matching(), visible = list.slice(0, 100);
+      const allBox = h('input', { type: 'checkbox', checked: visible.length > 0 && visible.every((i) => picked.has(i.id)), onchange: (e) => { visible.forEach((i) => (e.target.checked ? picked.add(i.id) : picked.delete(i.id))); paint(); } });
+      fill(rows, list.length ? [h('label', { class: 'bench-row bench-all' }, allBox, h('span', { class: 'muted small', text: `Select ${visible.length < list.length ? `the first ${visible.length} of ${list.length}` : `all ${list.length}`}` })),
+        visible.map((i) => h('div', { class: 'bench-row' }, h('input', { type: 'checkbox', checked: picked.has(i.id), 'aria-label': `Select ${i.title}`, onchange: (e) => { e.target.checked ? picked.add(i.id) : picked.delete(i.id); drawBar(); } }),
+          h('button', { type: 'button', class: 'bench-title', onclick: () => openPreview(toEntry(i, cmap), { onChanged: draw, list: visible.map((x) => toEntry(x, cmap)) }) }, h('span', { text: i.title }), h('span', { class: 'muted small', text: i.legacyPath || i.folderPath || '' })),
+          h('span', { class: 'pill pill-quiet', text: i.courseCode || 'No course' }), h('span', { class: 'pill', text: TAXONOMY.types[i.type] || '-' })))]
+        : h('p', { class: 'muted small', text: draft.show === 'review' && !draft.q && !draft.col ? 'Every record has been checked by staff.' : 'Nothing matches.' }));
+      drawBar();
+    }
+    function drawBar() {
+      const n = picked.size;
+      fill(bar, h('b', { text: n ? `${n} selected` : 'Select records to edit them together' }), n ? [
+        h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => apply({}, 'marked as checked') }, icon('check'), 'Mark as checked'),
+        h('button', { class: 'btn btn-sm', type: 'button', onclick: bulkForm }, icon('edit'), 'Change details'),
+        h('button', { class: 'btn btn-quiet btn-sm', type: 'button', onclick: () => { picked.clear(); paint(); } }, 'Clear')] : null);
+    }
+    async function apply(patch, done) {
+      const ids = [...picked];
+      try { await saveItems(ids, { ...patch, curated: true }); picked.clear(); toast(`${plural(ids.length, 'record')} ${done}`, 'ok'); await draw(); return true; }
+      catch (e) { toast(fsMessage(e), 'error', 7000); return false; }
+    }
+    function bulkForm() {
+      const sel = (id, dict) => h('select', { class: 'input', id }, h('option', { value: '', text: 'Leave as it is' }), dict.map(([k, v]) => h('option', { value: k, text: v })));
+      const type = sel('bk-type', Object.entries(TAXONOMY.types)), level = sel('bk-level', TAXONOMY.levels.map((l) => [l, l])), col = sel('bk-col', Object.entries(TAXONOMY.collections));
+      const code = h('input', { class: 'input mono', id: 'bk-code', placeholder: 'Leave as it is', maxlength: 16, list: 'bk-courses' });
+      const cur = h('input', { class: 'input', id: 'bk-cur', placeholder: 'Leave as it is, e.g. Syllabus 2019', maxlength: 120 });
+      const f = (l, i) => h('div', { class: 'field' }, h('label', { for: i.id, text: l }), i);
+      const save = h('button', { class: 'btn btn-primary', type: 'button', text: `Change ${plural(picked.size, 'record')}` });
+      const m = modal({ title: `Change ${plural(picked.size, 'record')}`, body: h('div', { class: 'stack' }, h('p', { class: 'muted small', text: 'Only what you fill in changes. The records count as checked afterwards.' }),
+        h('div', { class: 'grid-2' }, f('Collection', col), f('Material type', type)), h('div', { class: 'grid-2' }, f('Course code', code), f('Year / term', level)), f('Curriculum version(s), comma separated', cur),
+        h('datalist', { id: 'bk-courses' }, [...cmap.values()].map((c) => h('option', { value: c.id, label: c.title })))), actions: [save] });
+      save.onclick = async () => {
+        const id = code.value.trim() ? normCourse(code.value) : '';
+        if (id === null) return toast('Course code should look like ACCE-301.', 'error');
+        const curricula = cur.value.split(',').map((x) => x.trim()).filter(Boolean).slice(0, 8);
+        const patch = { ...(type.value && { type: type.value }), ...(level.value && { level: level.value }), ...(col.value && { collection: col.value }),
+          ...(id && { courseCode: id, courseTitle: cmap.get(id)?.title || '' }), ...(curricula.length && { curricula, curriculum: curricula.join(', ') }) };
+        if (!Object.keys(patch).length) return toast('Fill in at least one field.', 'warn');
+        save.disabled = true;
+        if (await apply(patch, 'changed')) m.close(); else save.disabled = false;
+      };
+    }
+    fill(bench, h('h2', {}, icon('edit'), 'Check the records'), h('p', { class: 'muted small', text: 'Details were guessed from file and folder names on import. Tick what is right, fix what is not, many at a time.' }),
+      h('div', { class: 'bench-tools' }, show, kind, q), bar, rows);
+    paint();
   }
 
   run.onclick = async () => {
     run.disabled = true; out.hidden = false; out.textContent = 'Crawling the Drive folders…';
     try {
-      const r = await importFromDrive((p) => { out.textContent = p.phase === 'crawl' ? `Crawling the Drive folders… ${p.files} files found` : `Writing records… ${p.done}/${p.total}`; });
+      const progress = (p) => { out.textContent = p.phase === 'crawl' ? `Crawling the Drive folders… ${p.files} files found` : `Writing records… ${p.done}/${p.total}`; };
+      const r = await importFromDrive(progress).catch(async (e) => {
+        if (e.code !== 'mass-missing') throw e;
+        const go = await ask({ title: 'Many files have disappeared', message: `${e.message} Mark them missing anyway? Only do this if you really removed them.`, confirm: 'Mark them missing', danger: true });
+        if (!go) throw e;
+        return importFromDrive(progress, { allowMissing: true });
+      });
       out.textContent = `Done. ${r.files} files in Drive: ${r.added} new records, ${r.updated} updated, ${r.missing} marked missing. Snapshot published (${r.snapshot.records} records).`;
       toast('Catalogue synced', 'ok');
       draw();
@@ -421,6 +506,30 @@ async function catalogue({ panel }) {
     run.disabled = false;
   };
   draw();
+}
+
+/** Groups of published files with the same size and format: almost always the same file twice. */
+function duplicates(all) {
+  const by = new Map();
+  for (const i of all) {
+    if (i.status !== 'published' || !(i.file?.size > 1024)) continue;
+    const k = `${i.file.size}|${i.file.mime}`;
+    by.set(k, [...(by.get(k) || []), i]);
+  }
+  return [...by.values()].filter((g) => g.length > 1).sort((a, b) => b[0].file.size - a[0].file.size);
+}
+
+const CSV_COLS = ['id', 'title', 'collection', 'type', 'courseCode', 'courseTitle', 'level', 'session', 'examKind', 'examYear', 'instructors', 'authors', 'curricula', 'language', 'tags', 'status', 'curated', 'contributor', 'fileName', 'sizeBytes', 'folder', 'link', 'added'];
+export function toCsv(items) {
+  // a leading = + - @ would run as a formula when the file is opened in a spreadsheet
+  const cell = (v) => { const t = String(Array.isArray(v) ? v.join('; ') : v ?? ''); return `"${(/^[=+\-@\t\r]/.test(t) ? `'${t}` : t).replace(/"/g, '""')}"`; };
+  const row = (i) => ({ ...i, fileName: i.file?.name, sizeBytes: i.file?.size, folder: i.legacyPath || i.folderPath, link: `${location.origin}/#/file/${i.id}`, added: i.approvedAt ? new Date(i.approvedAt).toISOString().slice(0, 10) : '' });
+  return '\ufeff' + [CSV_COLS.join(','), ...items.map(row).map((i) => CSV_COLS.map((c) => cell(i[c])).join(','))].join('\r\n');
+}
+function download(ext, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: ext === 'csv' ? 'text/csv' : 'application/json' }));
+  h('a', { href: url, download: `acce-catalogue-${new Date().toISOString().slice(0, 10)}.${ext}` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 function statTile(label, value, ic, tone) {
@@ -432,7 +541,30 @@ function courses({ panel, F, add }) {
   const body = h('div', { class: 'table-card glass' }, ...skeletonRows(5, 4));
   panel.append(h('div', { class: 'row-between' },
     h('p', { class: 'muted', text: 'The course catalogue powers autocomplete and filing suggestions. Courses are never deleted when a curriculum changes - mark them inactive and record the curriculum versions they belong to.' }),
-    h('button', { class: 'btn btn-primary', type: 'button', onclick: () => edit() }, icon('plus'), 'Add course')), body);
+    h('div', { class: 'chip-row' },
+      h('button', { class: 'btn btn-ghost', type: 'button', onclick: fillIn, title: 'Adds a course for every code in the catalogue, with the title from its folder' }, icon('sparkle'), 'Fill from catalogue'),
+      h('button', { class: 'btn btn-primary', type: 'button', onclick: () => edit() }, icon('plus'), 'Add course'))), body);
+
+  /** Courses the records mention but this list lacks (or has without a title). Never changes a title someone entered. */
+  async function fillIn(e) {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const { loadCatalog, courses: derived, publishSnapshot } = await import('../services/catalog.js');
+      await loadCatalog({ fresh: true });
+      const have = new Map(docs(await F.getDocs(F.collection(fb.db, 'courses'))).map((c) => [c.id, c]));
+      const add = [...(await derived()).values()].filter((c) => c.count && c.title && !have.get(c.id)?.title);
+      if (!add.length) toast('Every course in the catalogue is already here.', 'ok');
+      else {
+        const batch = F.writeBatch(fb.db);
+        for (const c of add) batch.set(F.doc(fb.db, 'courses', c.id), { code: c.id, title: c.title.slice(0, 160), program: c.program || 'bsc', level: c.level || '', active: true, updatedAt: F.serverTimestamp(), updatedBy: fb.user.email }, { merge: true });
+        await batch.commit();
+        await publishSnapshot();
+        toast(`${plural(add.length, 'course')} added. Check the titles.`, 'ok', 6000);
+      }
+    } catch (x) { toast(fsMessage(x), 'error', 7000); }
+    btn.disabled = false;
+  }
 
   add(F.onSnapshot(F.collection(fb.db, 'courses'), (snap) => {
     const rows = docs(snap).sort((a, b) => a.id.localeCompare(b.id));
@@ -466,7 +598,6 @@ function courses({ panel, F, add }) {
       h('label', { class: 'check' }, active, h('span', { text: 'Currently offered' }))),
     actions: [h('button', { class: 'btn btn-ghost', type: 'button', text: 'Cancel', onclick: () => m.close() }), save] });
     save.onclick = async () => {
-      const { normCourse } = await import('./metaform.js');
       const id = c.id || normCourse(code.value);
       if (!id) return toast('Course code should look like ACCE-3101.', 'error');
       const list = (v) => v.split(',').map((x) => x.trim()).filter(Boolean).slice(0, 20);
@@ -476,7 +607,7 @@ function courses({ panel, F, add }) {
           curricula: list(curricula.value), instructors: list(instructors.value), active: active.checked,
           updatedAt: F.serverTimestamp(), updatedBy: fb.user.email
         }, { merge: true });
-        toast('Course saved', 'ok'); m.close();
+        toast('Course saved. Publish the snapshot (Catalogue tab) to show it to everyone.', 'ok', 6000); m.close();
       } catch (e) { toast(fsMessage(e), 'error', 7000); }
     };
   }

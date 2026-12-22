@@ -2,7 +2,7 @@
 import test, { before, after, beforeEach } from 'node:test';
 import fs from 'node:fs';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, query, where, serverTimestamp, deleteDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, addDoc, collection, getDocs, query, where, serverTimestamp, deleteDoc, arrayUnion, arrayRemove } from 'firebase/firestore';
 
 let env;
 const [host, port] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
@@ -166,4 +166,33 @@ test('the catalogue snapshot is public to read and written by admins only', asyn
   await assertFails(setDoc(doc(as('a', 'adm@gmail.com'), 'catalogue/evil'), { items: [] }));
   await assertSucceeds(setDoc(doc(as('a', 'adm@gmail.com'), 'catalogue/0'), { version: 1, items: [{ id: 'x', title: 'T' }] }));
   await assertSucceeds(setDoc(doc(as('a', 'adm@gmail.com'), 'config/catalog'), { snapshot: { version: 1, chunks: 1, count: 1, builtAt: serverTimestamp() }, updatedAt: serverTimestamp(), updatedBy: 'adm@gmail.com' }, { merge: true }));
+});
+
+test('requests: public to read, one vote per account, resolved by staff only', async () => {
+  const wish = (uid, extra = {}) => ({ text: 'Term final 2022', courseCode: 'ACCE-301', type: 'question', uid, voters: [uid], status: 'open', createdAt: serverTimestamp(), ...extra });
+  const alice = as('alice', 'alice@gmail.com'), bob = as('bob', 'bob@gmail.com'), rev = as('r', 'rev@gmail.com');
+  await assertFails(setDoc(doc(anon(), 'requests/x'), wish('anon')));
+  await assertFails(setDoc(doc(as('alice', 'alice@gmail.com', false), 'requests/x'), wish('alice')), 'unverified address');
+  await assertFails(setDoc(doc(alice, 'requests/x'), wish('bob')));
+  await assertFails(setDoc(doc(alice, 'requests/x'), wish('alice', { voters: ['alice', 'bob'] })));
+  await assertFails(setDoc(doc(alice, 'requests/x'), wish('alice', { email: 'alice@gmail.com' })), 'no personal data in public documents');
+  await assertFails(setDoc(doc(alice, 'requests/x'), wish('alice', { courseCode: 'nonsense' })));
+  await assertFails(setDoc(doc(alice, 'requests/x'), wish('alice', { status: 'done' })));
+  await assertSucceeds(setDoc(doc(alice, 'requests/x'), wish('alice')));
+  await assertSucceeds(getDoc(doc(anon(), 'requests/x')));
+
+  await assertSucceeds(updateDoc(doc(bob, 'requests/x'), { voters: arrayUnion('bob') }));
+  await assertFails(updateDoc(doc(bob, 'requests/x'), { voters: arrayUnion('carol') }), 'voting for someone else');
+  await assertFails(updateDoc(doc(bob, 'requests/x'), { voters: arrayRemove('alice') }));
+  await assertFails(updateDoc(doc(bob, 'requests/x'), { voters: ['alice', 'bob', 'bob'] }), 'voting twice');
+  await assertFails(updateDoc(doc(anon(), 'requests/x'), { voters: arrayUnion('anon') }));
+  await assertFails(updateDoc(doc(alice, 'requests/x'), { text: 'Something else' }));
+  await assertSucceeds(updateDoc(doc(bob, 'requests/x'), { voters: arrayRemove('bob') }));
+
+  await assertFails(updateDoc(doc(alice, 'requests/x'), { status: 'done' }));
+  await assertFails(deleteDoc(doc(bob, 'requests/x')));
+  await assertSucceeds(updateDoc(doc(rev, 'requests/x'), { status: 'done', itemId: 'f1', answer: '', resolvedBy: 'r', resolvedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(bob, 'requests/x'), { voters: arrayUnion('bob') }), 'closed');
+  await assertFails(deleteDoc(doc(alice, 'requests/x')), 'closed requests stay');
+  await assertSucceeds(deleteDoc(doc(rev, 'requests/x')));
 });

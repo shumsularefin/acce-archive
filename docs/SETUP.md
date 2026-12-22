@@ -85,9 +85,11 @@ This works before the upload backend is connected. Once the backend is connected
 
 Open **Dashboard → Catalogue → Import / sync from Drive**. Every file in the public folders gets a catalogue record, with details inferred from its name and folders. The first import switches browsing and search to the catalogue (the virtual library). Then:
 
-- work through **Needs review** (or the "Needs review" badges in the library) and correct the details with **Edit record**;
+- work through **Check the records**: select several at once, then *Mark as checked* or *Change details* (single records: open one and choose **Edit record**);
+- run **Dashboard → Courses → Fill from catalogue** once and correct the course titles;
+- look through **Possible duplicates**, and download a **Backup**;
 - add curricula to records ("Syllabus 2019, Syllabus 2023") so the curriculum filter works;
-- run the import again whenever files are added directly in Drive. It never overwrites your edits.
+- run the import again whenever files are added directly in Drive. It never overwrites records you have checked; the others get better guesses each time.
 
 With the backend connected, also run **Dashboard → Settings → Maintenance → Index checksums** once, so duplicate uploads are refused from day one.
 
@@ -107,6 +109,7 @@ With the backend connected, also run **Dashboard → Settings → Maintenance �
 | Site stays browse-only and the console says *Firebase web app is not registered* | Do step 1.1. |
 | "Uploads open soon" / "Uploads not connected" | The upload service URL is not set. Paste the web app URL in **Dashboard → Settings → Upload service** (step 2.6). If **Test** fails, check the deployment's access is *Anyone*. |
 | "Search is unavailable: access denied" | Fixed in the site: Drive refuses multi-folder queries made with an API key, so the crawler now lists one folder per request. If it reappears, check the folders are still shared *Anyone with the link* and the key's website restrictions include the site's domain. |
+| The *Wanted* page says *Requests open soon* | The rules on the server are older than this site. Deploy them (`npm run deploy:rules`). |
 | Catalogue import says *the Firestore rules on the server are older than this site* | Deploy the rules (`npm run deploy:rules`), then run the import again. Until then, browsing keeps using the Drive folders. |
 | Backend says *not configured (FIREBASE_API_KEY)* | Add the script property, then redeploy a new version. |
 | `checkSetup` says *Firestore not reachable: … has not been used in project* | Enable the **Cloud Firestore API** for project `accearchive` in Google Cloud console. The script account must also be an owner/editor of the Firebase project; otherwise grant it *Cloud Datastore User* + *Service Usage Consumer*. |

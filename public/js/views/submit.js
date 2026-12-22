@@ -8,7 +8,7 @@ import { h, icon, fmtSize, toast, emptyState, fill } from '../lib/dom.js';
 import { fb, isOwner } from '../services/firebase.js';
 import { backendReady, backendConfig, uploadFile, submitLink, extOf, acceptAttr } from '../services/backend.js';
 import { inferCourse, inferType } from '../lib/infer.js';
-import { buildMetaForm } from './metaform.js';
+import { buildMetaForm, normCourse } from './metaform.js';
 import { profileForm } from './gate.js';
 
 const MAX_BATCH = 10;
@@ -30,7 +30,7 @@ export async function render({ root, query, navigate }) {
     root.append(h('section', { class: 'page narrow' },
       h('div', { class: 'page-head' }, h('span', { class: 'eyebrow', text: 'Upload \u00b7 one-time step' }), h('h1', { text: 'Tell us who you are' }),
         h('p', { class: 'muted', text: 'Reviewers use this to credit your uploads. You only do this once.' })),
-      h('div', { class: 'card glass' }, profileForm({ submitLabel: 'Continue to upload', onSaved: () => navigate('#/submit') }))));
+      h('div', { class: 'card glass' }, profileForm({ submitLabel: 'Continue to upload', onSaved: () => navigate(location.hash) }))));
     return;
   }
   const cfg = await backendConfig();
@@ -76,8 +76,13 @@ export async function render({ root, query, navigate }) {
 
   /* ---------- step 2: describe ---------- */
   const meta = await buildMetaForm({ hideTitle: true, simple: true, initial: {
-    collection: CONFIG.folders[query.get('c')] ? query.get('c') : 'bsc', rights: 'educational'
+    collection: CONFIG.folders[query.get('c')] ? query.get('c') : 'bsc', rights: 'educational',
+    // links such as "Add past question papers" on a course page arrive with these filled in
+    type: TAXONOMY.types[query.get('type')] ? query.get('type') : '',
+    level: TAXONOMY.levels.includes(query.get('level')) ? query.get('level') : '',
+    courseCode: normCourse(query.get('course')) || ''
   } });
+  if (meta.fields.courseCode.value) meta.fields.courseCode.dispatchEvent(new Event('change'));
 
   /* ---------- step 3: confirm ---------- */
   const declare = h('input', { type: 'checkbox', id: 's-declare' });

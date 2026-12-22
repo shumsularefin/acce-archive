@@ -3,6 +3,9 @@
    Everything that renders user or Drive data goes through h() / text
    nodes, never innerHTML, so file names cannot inject markup.
    ============================================================ */
+const SITE = 'ACCE Archive · GSTU';
+export function setTitle(t) { document.title = t ? `${t} · ACCE Archive` : SITE; }
+
 export const $ = (s, root = document) => root.querySelector(s);
 export const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
@@ -16,7 +19,9 @@ export function h(tag, attrs, ...children) {
       else if (k === 'class') el.className = v;
       else if (k === 'text') el.textContent = v;
       else if (k === 'dataset') Object.assign(el.dataset, v);
-      else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+      else if (k === 'style' && typeof v === 'object') {
+        for (const [p, x] of Object.entries(v)) p.startsWith('--') ? el.style.setProperty(p, x) : (el.style[p] = x);
+      }
       else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
       else if (k in el && typeof v !== 'string') el[k] = v;
       else el.setAttribute(k, v === true ? '' : v);
@@ -85,7 +90,7 @@ export function relTime(v) {
 }
 
 export const fmtSession = (s) => (s && /^\d{4}(-\d{2})?$/.test(s) ? `${s.slice(0, 4)}–${s.length > 4 ? s.slice(5) : String(+s + 1).slice(2)}` : s || '');
-export const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+export const plural = (n, word, many = `${word}s`) => `${n.toLocaleString()} ${n === 1 ? word : many}`;
 export const initials = (name) => (name || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
 
 export function debounce(fn, ms = 200) {
@@ -102,7 +107,10 @@ export const store = {
 /* ---------- toasts ---------- */
 export function toast(message, kind = 'info', ms = 4200) {
   let host = $('#toasts');
-  if (!host) { host = h('div', { id: 'toasts', class: 'toasts', 'aria-live': 'polite' }); document.body.append(host); }
+  if (!host) host = h('div', { id: 'toasts', class: 'toasts', 'aria-live': 'polite' });
+  // an open dialog sits in the browser's top layer, above everything else on the page
+  const layer = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+  if (host.parentNode !== layer) layer.append(host);
   const ico = { info: 'info', ok: 'check', error: 'alert', warn: 'alert' }[kind] || 'info';
   const t = h('div', { class: `toast toast-${kind}`, role: kind === 'error' ? 'alert' : 'status' }, icon(ico), h('span', { text: message }));
   host.append(t);
@@ -111,19 +119,58 @@ export function toast(message, kind = 'info', ms = 4200) {
 }
 
 /* ---------- dialogs ---------- */
-export function modal({ title, body, actions = [], wide = false, onClose, className = '' }) {
+/* Each open dialog owns one history entry, so the phone's Back button closes the dialog
+   instead of leaving the page. history.state.dlg says how many should be open. */
+const openDialogs = [];
+const wanted = () => history.state?.dlg || 0;
+let travelling = false;                       // a history.go() of ours has not landed yet
+function syncHistory() {
+  if (travelling) return;
+  const entries = wanted(), open = openDialogs.length;
+  if (entries > open) {
+    travelling = true;
+    setTimeout(() => { travelling = false; }, 1500);
+    history.go(open - entries);
+  } else for (let i = entries; i < open; i++) history.pushState({ dlg: i + 1 }, '', openDialogs[i].url || location.href);
+}
+window.addEventListener('popstate', () => {
+  if (travelling) travelling = false;
+  else while (openDialogs.length > wanted()) openDialogs[openDialogs.length - 1].close();
+  syncHistory();
+});
+/** True while history is stepping back over entries whose dialogs are already closed. */
+export const settling = () => travelling || wanted() > openDialogs.length;
+/** Close everything (the page underneath is changing). */
+export function closeDialogs() { while (openDialogs.length) openDialogs[openDialogs.length - 1].close(); }
+
+/** url: shown in the address bar while the dialog is open (e.g. the item's permanent link). */
+export function modal({ title, body, actions = [], wide = false, onClose, className = '', url = '' }) {
   const dlg = h('dialog', { class: `modal glass ${wide ? 'modal-wide' : ''} ${className}`.trim(), 'aria-label': title });
-  const close = () => { if (dlg.open) dlg.close(); };
-  const head = h('header', { class: 'modal-head' },
-    h('h2', { text: title }),
+  const forget = () => { const i = openDialogs.indexOf(entry); if (i >= 0) openDialogs.splice(i, 1); };
+  const close = () => { forget(); if (dlg.open) dlg.close(); };
+  const entry = { close, url };
+  const heading = h('h2', { text: title });
+  const head = h('header', { class: 'modal-head' }, heading,
     h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x')));
   const foot = actions.length ? h('footer', { class: 'modal-foot' }, actions) : null;
   dlg.append(head, h('div', { class: 'modal-body' }, body), foot || '');
-  dlg.addEventListener('close', () => { onClose?.(); dlg.remove(); });
-  dlg.addEventListener('click', (e) => { if (e.target === dlg) close(); });
+  // the close event arrives after any navigation the click caused, so a link inside a dialog is left alone
+  dlg.addEventListener('close', () => {
+    forget(); onClose?.();
+    const toasts = dlg.querySelector('#toasts');       // keep messages that are still showing
+    if (toasts) document.body.append(toasts);
+    dlg.remove(); syncHistory();
+  });
+  // a press that starts inside (selecting text, dragging) and ends outside is not a click on the backdrop
+  let pressed = null;
+  dlg.addEventListener('pointerdown', (e) => { pressed = e.target; });
+  dlg.addEventListener('click', (e) => { if (e.target === dlg && pressed === dlg) close(); });
   document.body.append(dlg);
   dlg.showModal();
-  return { el: dlg, close };
+  openDialogs.push(entry);
+  if (!travelling && url && wanted() === openDialogs.length) history.replaceState(history.state, '', url);   // takes over a just-closed dialog's entry
+  else syncHistory();
+  return { el: dlg, close, setTitle: (t) => { heading.textContent = t; dlg.setAttribute('aria-label', t); } };
 }
 
 /** Resolves to the entered text (or true) when confirmed, null when cancelled. */
@@ -146,8 +193,29 @@ export function ask({ title, message, confirm = 'Confirm', danger = false, input
   });
 }
 
-export function copyText(text, label = 'Link copied') {
-  navigator.clipboard?.writeText(text).then(() => toast(label, 'ok'), () => toast('Could not copy', 'error'));
+export async function copyText(text, label = 'Link copied') {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    // older browsers and in-app browsers (Messenger, Facebook) without clipboard access
+    const area = h('textarea', { style: { position: 'fixed', opacity: '0' }, 'aria-hidden': 'true' });
+    area.value = text;
+    (document.querySelector('dialog[open]:last-of-type') || document.body).append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch {}
+    area.remove();
+    if (!ok) return toast('Could not copy', 'error');
+  }
+  toast(label, 'ok');
+}
+
+/** The phone's own share sheet (WhatsApp, Messenger…) where there is one, else copy the link. */
+export async function share({ title, url, text }) {
+  if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+    try { await navigator.share({ title, text, url }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  copyText(text ? `${text}\n${url}` : url);
 }
 
 export function skeletonRows(n = 6, cols = 3) {

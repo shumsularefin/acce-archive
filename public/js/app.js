@@ -2,8 +2,8 @@
    ACCE Archive - application shell
    Hash router, header/navigation, sign-in gate, theme, quick search.
    ============================================================ */
-import { CONFIG } from './config.js';
-import { $, h, icon, store, toast, initials, fill } from './lib/dom.js';
+import { $, h, icon, store, toast, initials, fill, setTitle, closeDialogs, settling } from './lib/dom.js';
+import { parseRoute, safeNext, page } from './lib/route.js';
 import { fb, initFirebase, onSession, signOut, isStaff, getSettings, fs, saveProfile } from './services/firebase.js';
 import { student, logVisit } from './services/student.js';
 import { openQuickSearch } from './views/quicksearch.js';
@@ -11,90 +11,150 @@ import { loadBackend } from './services/backend.js';
 
 const ROUTES = [
   { re: /^\/?$/, view: () => import('./views/home.js'), nav: 'home' },
-  { re: /^\/library(?:\/(\w+))?((?:\/[^/]+)*)\/?$/, view: () => import('./views/library.js'), nav: 'home' },
-  { re: /^\/browse\/(\w+)((?:\/[\w-]+)*)\/?$/, view: () => import('./views/browse.js'), nav: 'home' },
+  { re: /^\/library(?:\/(\w+))?((?:\/[^/]+)*)\/?$/, view: () => import('./views/library.js'), nav: 'home', title: 'Library' },
+  { re: /^\/course\/([^/]+)\/?$/, view: () => import('./views/course.js'), nav: 'home', title: 'Course' },
+  { re: /^\/browse\/(\w+)((?:\/[\w-]+)*)\/?$/, view: () => import('./views/browse.js'), nav: 'home', title: 'Folders' },
   { re: /^\/file\/([\w-]+)\/?$/, view: () => import('./views/file.js'), nav: 'home' },
-  { re: /^\/search\/?$/, view: () => import('./views/search.js'), nav: 'search' },
-  { re: /^\/submit\/?$/, view: () => import('./views/submit.js'), nav: 'submit', auth: true },
-  { re: /^\/my\/?$/, view: () => import('./views/my.js'), nav: 'my', auth: true },
-  { re: /^\/profile\/?$/, view: () => import('./views/profile.js'), nav: 'my', auth: true },
-  { re: /^\/admin(?:\/(\w+))?(?:\/([\w-]+))?\/?$/, view: () => import('./views/admin.js'), nav: 'admin', staff: true },
-  { re: /^\/about\/?$/, view: () => import('./views/about.js'), nav: 'about' },
-  { re: /^\/signin\/?$/, view: () => import('./views/signin.js'), nav: 'signin' }
+  { re: /^\/search\/?$/, view: () => import('./views/search.js'), nav: 'search', title: 'Search' },
+  { re: /^\/(saved|list)\/?$/, view: () => import('./views/saved.js'), nav: 'saved', title: 'Saved' },
+  { re: /^\/wanted\/?$/, view: () => import('./views/wanted.js'), nav: 'wanted', title: 'Wanted' },
+  { re: /^\/submit\/?$/, view: () => import('./views/submit.js'), nav: 'submit', auth: true, title: 'Upload' },
+  { re: /^\/my\/?$/, view: () => import('./views/my.js'), nav: 'my', auth: true, title: 'My uploads' },
+  { re: /^\/profile\/?$/, view: () => import('./views/profile.js'), nav: 'my', auth: true, title: 'Profile' },
+  { re: /^\/admin(?:\/(\w+))?(?:\/([\w-]+))?\/?$/, view: () => import('./views/admin.js'), nav: 'admin', staff: true, title: 'Dashboard' },
+  { re: /^\/about\/?$/, view: () => import('./views/about.js'), nav: 'about', title: 'About' },
+  { re: /^\/signin\/?$/, view: () => import('./views/signin.js'), nav: 'signin', title: 'Sign in' }
 ];
 
 const NAV = [
   { key: 'home', href: '#/', label: 'Home', ic: 'home' },
   { key: 'search', href: '#/search', label: 'Search', ic: 'search' },
+  { key: 'saved', href: '#/saved', label: 'Saved', ic: 'bookmark' },
+  { key: 'wanted', href: '#/wanted', label: 'Wanted', ic: 'question', tabbar: false },
   { key: 'submit', href: '#/submit', label: 'Upload', ic: 'upload' },
-  { key: 'my', href: '#/my', label: 'My uploads', ic: 'inbox', auth: true },
+  { key: 'my', href: '#/my', label: 'My uploads', ic: 'inbox', auth: true, tabbar: false },
   { key: 'admin', href: '#/admin', label: 'Dashboard', ic: 'shield', staff: true }
 ];
 
 const app = $('#app'), gate = $('#gate'), view = $('#view');
-let cleanup = null, routeToken = 0, mode = null, pendingBadge = 0;
+let cleanup = null, routeToken = 0, mode = null, pendingBadge = 0, activeNav = '';
 let closeAccountMenu = () => {};
 document.addEventListener('click', (e) => closeAccountMenu(e));
 
 /* ---------- routing ---------- */
-export function parseHash() {
-  let raw = location.hash.replace(/^#/, '');
-  try { raw = decodeURIComponent(raw); } catch {}
-  raw ||= '/';
-  const [pathAndQuery, anchor = ''] = raw.split('#');
-  const [path, qs = ''] = pathAndQuery.split('?');
-  return { path: path || '/', query: new URLSearchParams(qs), anchor };
-}
+export const parseHash = () => parseRoute(location.hash);
 
 export const navigate = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
+
+/* Where each history entry was scrolled to, so Back returns to the same place in a list. */
+history.scrollRestoration = 'manual';
+const scrolls = new Map();
+let entryKey = null;
+const rememberScroll = () => { if (entryKey) scrolls.set(entryKey, window.scrollY); };
+function enterEntry() {
+  entryKey = history.state?.k || null;
+  if (entryKey) return scrolls.get(entryKey) || 0;
+  entryKey = Math.random().toString(36).slice(2);
+  history.replaceState({ ...history.state, k: entryKey }, '');
+  return 0;
+}
+/** Lists are drawn from saved data a moment after the page, so keep trying briefly. */
+function restoreScroll(y, token) {
+  window.scrollTo({ top: y, behavior: 'instant' });
+  const until = performance.now() + 900;
+  const again = () => {
+    if (token !== routeToken || Math.abs(window.scrollY - y) < 4 || performance.now() > until) return;
+    window.scrollTo({ top: y, behavior: 'instant' });
+    requestAnimationFrame(again);
+  };
+  if (y) requestAnimationFrame(again);
+}
+
+function runCleanup() {
+  try { cleanup?.(); } catch {}
+  cleanup = null;
+}
 
 async function render() {
   if (mode !== 'app') return;
   const token = ++routeToken;
   const { path, query, anchor } = parseHash();
   const route = ROUTES.find((r) => r.re.test(path));
-  if (!route) return navigate('#/');
+  if (!route) return location.replace('#/');
   const params = path.match(route.re).slice(1);
+  const samePage = page.hash === location.hash;
+  if (!samePage) rememberScroll();
+  const firstPage = page.hash === null;
+  page.hash = location.hash;
+  const scrollY = samePage ? window.scrollY : enterEntry();
 
-  try { cleanup?.(); } catch {}
-  cleanup = null;
+  runCleanup();
   drawNav(route.nav);
+  setTitle(route.title);
 
-  if (route.auth && !fb.user) return guard(path, 'contributor', token);
-  if (route.staff && !isStaff()) return guard(path, fb.user ? 'not-staff' : 'staff', token);
-
+  if ((route.auth && !fb.user) || (route.staff && !isStaff())) {
+    if (!fb.settled) return waitForSignIn(token);
+    return guard(path + (query.size ? `?${query}` : ''), route.auth ? 'contributor' : fb.user ? 'not-staff' : 'staff', token);
+  }
   // the upload-service URL may come from config/settings (one cached read; never hold the page for long)
-  if (fb.ready) await Promise.race([loadBackend(), new Promise((r) => setTimeout(r, 2500))]);
-  const mod = await route.view();
+  if (route.auth || route.staff) await Promise.race([loadBackend().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+  let mod;
+  try { mod = await route.view(); }
+  catch (e) { if (token === routeToken) pageError(e); return; }
   if (token !== routeToken) return;
   const swap = async () => {
     fill(view);
-    view.scrollTop = 0;
-    const out = await mod.render({ root: view, params, query, anchor, navigate });
-    if (token === routeToken) cleanup = typeof out === 'function' ? out : null;
-    else if (typeof out === 'function') out();
+    try {
+      const out = await mod.render({ root: view, params, query, anchor, path, navigate });
+      if (token === routeToken) cleanup = typeof out === 'function' ? out : null;
+      else if (typeof out === 'function') out();
+    } catch (e) { if (token === routeToken) pageError(e); }
   };
-  if (document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) document.startViewTransition(swap);
-  else await swap();
+  if (!samePage && document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const t = document.startViewTransition(swap);
+    // rejects when the next page starts before the fade has: the page itself is still drawn
+    t.ready.catch(() => {}); t.finished.catch(() => {});
+    await t.updateCallbackDone;
+  } else await swap();
+  if (token !== routeToken) return;
   if (anchor) requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth' }));
-  else window.scrollTo({ top: 0 });
+  else restoreScroll(scrollY, token);
+  // keyboard and screen-reader users continue from the new page, not from the link that is gone
+  if (!firstPage && !samePage && !view.contains(document.activeElement) && !document.querySelector('dialog[open]')) view.focus({ preventScroll: true });
+}
+
+function pageError(e) {
+  console.error(e);
+  const offline = !navigator.onLine || /import|fetch/i.test(e.message);
+  fill(view, h('section', { class: 'page narrow' }, h('div', { class: 'empty', role: 'alert' },
+    h('div', { class: 'empty-ic' }, icon('alert')),
+    h('h3', { text: offline ? 'This page could not be loaded' : 'Something went wrong on this page' }),
+    h('p', { text: offline ? 'Check your connection and try again.' : 'Try again; if it keeps happening, tell the archive team what you were doing.' }),
+    h('button', { class: 'btn btn-primary', type: 'button', onclick: () => location.reload() }, icon('refresh'), 'Try again'))));
+}
+
+/** A protected page opened before Firebase has said who is signed in. */
+function waitForSignIn(token) {
+  fill(view, h('section', { class: 'page narrow center-page' }, h('div', { class: 'stat stat-loading' }, h('span', { class: 'spinner' }), h('span', { text: 'Checking your sign-in…' }))));
+  initFirebase().then(() => { if (token === routeToken) render(); });
 }
 
 /** Sign-in prompt (or "not on the team" notice) shown in place of a protected page. */
-async function guard(path, kind, token) {
+async function guard(next, kind, token) {
   const { signInPanel } = await import('./views/signin.js');
   if (token !== routeToken) return;
-  fill(view, h('section', { class: 'page narrow center-page' }, signInPanel({ kind, next: path })));
+  fill(view, h('section', { class: 'page narrow center-page' }, signInPanel({ kind, next })));
 }
 
 /* ---------- header ---------- */
-function drawNav(active) {
+function drawNav(active = activeNav) {
+  activeNav = active;
   const visible = NAV.filter((n) => (!n.auth || fb.user) && (!n.staff || isStaff()));
   const link = (n, cls) => h('a', { class: `${cls} ${n.key === active ? 'active' : ''}`, href: n.href, 'aria-current': n.key === active ? 'page' : null },
     icon(n.ic), h('span', { text: n.label }),
     n.key === 'admin' && pendingBadge ? h('b', { class: 'badge-dot', text: pendingBadge > 99 ? '99+' : pendingBadge }) : null);
   fill($('#main-nav'), ...visible.map((n) => link(n, 'nav-link')));
-  fill($('#tabbar'), ...visible.map((n) => link(n, 'tab-link')));
+  fill($('#tabbar'), ...visible.filter((n) => n.tabbar !== false).map((n) => link(n, 'tab-link')));
 }
 
 function drawAccount() {
@@ -111,10 +171,17 @@ function drawAccount() {
     h('a', { href: '#/submit', role: 'menuitem' }, icon('upload'), 'Upload material'),
     h('a', { href: '#/my', role: 'menuitem' }, icon('inbox'), 'My uploads'),
     h('a', { href: '#/profile', role: 'menuitem' }, icon('user'), 'Profile'),
+    ...commonMenu(),
     h('hr'),
     h('button', { type: 'button', role: 'menuitem', onclick: () => signOut().then(() => toast('Signed out', 'ok')) }, icon('logout'), 'Sign out'));
   fill(box, ...accountMenu(avatar, menu, 'Account menu'));
 }
+
+/** On small screens these have no room in the header. */
+const commonMenu = () => [
+  h('a', { href: '#/wanted', role: 'menuitem' }, icon('question'), 'Wanted material'),
+  h('button', { type: 'button', role: 'menuitem', class: 'menu-theme', onclick: toggleTheme }, icon('sun'), 'Switch light / dark')
+];
 
 const ROLE_LABEL = { owner: 'Owner', admin: 'Editor (admin)', reviewer: 'Reviewer' };
 
@@ -128,6 +195,7 @@ function drawGuestAccount(box) {
       h('span', { class: 'pill pill-info' }, 'Student access')),
     h('a', { href: '#/signin', role: 'menuitem' }, icon('upload'), 'Sign in with Google to upload'),
     h('a', { href: '#/signin?next=/admin', role: 'menuitem' }, icon('shield'), 'Staff & editor sign-in'),
+    ...commonMenu(),
     h('hr'),
     h('button', { type: 'button', role: 'menuitem', onclick: () => { student.clear(); decide(); } }, icon('logout'), 'Not you? Change student'));
   fill(box, signInBtn, ...accountMenu(h('span', { class: 'avatar-txt', text: initials(s.name) }), menu, 'Student menu'));
@@ -150,7 +218,7 @@ async function refreshStaffBadge() {
     const F = fs();
     const snap = await F.getCountFromServer(F.query(F.collection(fb.db, 'submissions'), F.where('status', '==', 'pending')));
     pendingBadge = snap.data().count;
-    drawNav(ROUTES.find((r) => r.re.test(parseHash().path))?.nav);
+    drawNav();
   } catch {}
 }
 
@@ -173,11 +241,12 @@ function applyTheme(t) {
 }
 applyTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
 darkQuery.addEventListener?.('change', (e) => { if (!store.get('acce.theme')) applyTheme(e.matches ? 'dark' : 'light'); });
-$('#theme-btn').addEventListener('click', () => {
+function toggleTheme() {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
   applyTheme(next);
   store.set('acce.theme', next);
-});
+}
+$('#theme-btn').addEventListener('click', toggleTheme);
 
 /* ---------- keyboard ---------- */
 document.addEventListener('keydown', (e) => {
@@ -192,27 +261,29 @@ document.addEventListener('keydown', (e) => {
 $('#search-trigger').addEventListener('click', () => openQuickSearch());
 
 /* ---------- boot ---------- */
-let identity = null;
+let identity = null, firebaseSeen = false;
 function setMode(next) {
   $('#boot')?.remove();
   if (next === 'app') {
-    const who = `${fb.user?.uid || student.get()?.sid || 'anon'}|${fb.role || ''}|${fb.ready}`;
-    if (mode === 'app' && who === identity) return;          // nothing changed: keep the current view
+    if (fb.ready && !firebaseSeen) { firebaseSeen = true; showAnnouncement(); }
+    const who = `${fb.user?.uid || student.get()?.sid || 'anon'}|${fb.role || ''}`;
+    if (mode === 'app' && who === identity) return;          // same person: never redraw what they are reading or typing
     const justSignedIn = fb.user && !identity?.startsWith(fb.user.uid);
     identity = who;
     gate.hidden = true; fill(gate);
     app.hidden = false;
-    const changed = mode !== 'app';
     mode = 'app';
     drawAccount();
-    if (changed || fb.ready) showAnnouncement();
     refreshStaffBadge();
     const next = justSignedIn && takeNext();
-    if (next && next !== parseHash().path) { location.hash = '#' + next; return; }
+    if (next && '#' + next !== location.hash) { location.hash = '#' + next; return; }
     render();
   } else {
     if (mode === next) return;                               // don't wipe a half-filled form
     mode = next;
+    routeToken++;
+    closeDialogs(); runCleanup(); fill(view);                // stops live queries that belonged to the last person
+    identity = page.hash = null;
     app.hidden = true;
     gate.hidden = false;
     import('./views/gate.js').then((g) => g.renderGate(gate, next));
@@ -224,7 +295,7 @@ function takeNext() {
   try {
     const n = sessionStorage.getItem('acce.next');
     sessionStorage.removeItem('acce.next');
-    return n && /^\/[\w/-]*$/.test(n) ? n : null;
+    return safeNext(n);
   } catch { return null; }
 }
 
@@ -253,10 +324,31 @@ function decide() {
   setMode('student');
 }
 
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => {
+  if (settling()) return;                                    // stepping back over a closed dialog
+  if (location.hash === page.hash) return;                   // a dialog's own address closed: the page is still there
+  closeDialogs();
+  render();
+});
+window.addEventListener('acce:rerender', render);
+window.addEventListener('beforeunload', rememberScroll);
 window.addEventListener('acce:student', () => decide());
 
+/* ---------- connection & offline copy ---------- */
+function showConnection() {
+  const bar = $('#offline');
+  bar.hidden = navigator.onLine;
+}
+window.addEventListener('online', showConnection);
+window.addEventListener('offline', showConnection);
+showConnection();
+// keeps the site itself (not the files in Drive) usable without a connection
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch((e) => console.info('Offline copy unavailable:', e.message)));
+}
+
 (async function boot() {
+  if (history.state?.dlg) history.replaceState(null, '');     // reloaded with a dialog open: it is gone now
   onSession(() => decide());
   // A returning student is let in at once, as on the original site; Firebase loads in the background.
   // Otherwise give Firebase a moment so signed-in staff don't see the student form flash past.
